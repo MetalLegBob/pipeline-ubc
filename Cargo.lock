@@ -1048,9 +1048,9 @@ dependencies = [
 
 [[package]]
 name = "pipeline-strategy-interface"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "802bedf7d77f62d93c114a78689b95a769e55d3f626b3d1c9df141d488601d20"
+checksum = "0db5c90b3ca698aec00d86b929587a86f4f58ec16cc048cd70828021ad943cef"
 dependencies = [
  "borsh",
 ]

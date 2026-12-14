@@ -7,6 +7,9 @@
 //! the AMM the creator chose, through the target's `pipeline_seed_liquidity`, at the
 //! curve's final price.
 //!
+//! At launch the curve asks the target's read-only `pipeline_check_seed` whether it would
+//! accept the seed, so a launch into a target that would refuse it fails at once.
+//!
 //! If the curve hasn't graduated 3 days after completing, or hasn't completed by its
 //! optional deadline, it refunds instead: holders return their tokens with `redeem` and
 //! all receive the same share of the quote raised, at the average price paid.
@@ -86,6 +89,9 @@ pub const MAX_PRICE_TOLERANCE_BPS: u16 = 10_000;
 pub const CURVE_DISCRIMINATOR: &[u8; 8] = &[237, 63, 3, 29, 31, 105, 73, 35];
 
 const BPS: u64 = 10_000;
+/// Gross quote paid per unit raised at the highest combined fee (95%).
+const MAX_FEE_MULTIPLE: u128 =
+    BPS as u128 / (BPS as u128 - MAX_CURVE_FEE_BPS as u128 - MAX_LAUNCH_FEE_BPS as u128);
 const SYSTEM_PROGRAM_ID: Pubkey = Pubkey::from_str_const("11111111111111111111111111111111");
 
 #[program]
@@ -94,6 +100,10 @@ pub mod bonding_curve {
 
     /// Called by the Pipeline router from `create_market`. `data` is a Borsh-encoded
     /// [`InitParams`].
+    ///
+    /// The target must be a registered strategy whose `pipeline_check_seed` accepts the
+    /// least seed graduation can offer, with the launch's seed data; otherwise the launch
+    /// fails. Accounts after [`InitMarket`]'s are passed to that check, read-only.
     pub fn pipeline_init_market<'info>(
         ctx: Context<'info, InitMarket<'info>>,
         data: Vec<u8>,
@@ -108,6 +118,13 @@ pub mod bonding_curve {
             market_signer,
             CurveError::NotPipeline
         );
+        // A launch into a target that isn't a registered, deployed strategy could never
+        // graduate.
+        require_registered_strategy(
+            &params.target_program,
+            &accounts.target_program,
+            &accounts.target_registration,
+        )?;
         let new_mint = matches!(params.launch, Launch::NewMint { .. });
         let token_mint = accounts.token_mint.key();
         let params_hash = if new_mint {
@@ -144,7 +161,7 @@ pub mod bonding_curve {
             sold: shape.curve_tokens,
             raised: params.graduation_threshold,
         };
-        completed
+        let (least_pool_quote, least_pool_tokens) = completed
             .graduation_amounts(
                 params.graduation_threshold - params.graduation_reward,
                 shape.graduation_tokens + shape.leftover,
@@ -193,8 +210,9 @@ pub mod bonding_curve {
                     accounts.token_program.key(),
                     CurveError::WrongAccount
                 );
-                // Fails unless the account is at least mint-sized.
-                mint_decimals(&accounts.token_mint)?;
+                // Refused now if the mint could ever create, seize or freeze units;
+                // its supply is checked when the curve opens.
+                existing_mint_supply(&accounts.token_mint, Clock::get()?.epoch)?;
             }
         }
         require_keys_eq!(
@@ -264,6 +282,24 @@ pub mod bonding_curve {
         } else {
             Status::AwaitingFunds
         };
+
+        // The target must accept the seed now, or a launch it would refuse at graduation
+        // raises money that can only be refunded. It is offered the least graduation can
+        // offer, as it would arrive in the escrows (less any transfer fee).
+        check_target_accepts_seed(
+            accounts,
+            ctx.remaining_accounts,
+            &params.target_program,
+            [
+                amount_after_transfer_fee(&accounts.token_mint, least_pool_tokens, clock.epoch)?,
+                amount_after_transfer_fee(
+                    &accounts.quote_mint.to_account_info(),
+                    least_pool_quote,
+                    clock.epoch,
+                )?,
+            ],
+            &params.target_seed_data,
+        )?;
 
         let curve_key_for_lp = curve_key;
         let curve = Curve {
@@ -399,6 +435,15 @@ pub mod bonding_curve {
             output_vault,
             CurveError::WrongAccount
         );
+        // The trader's accounts are never the curve's own: a transfer from a vault to itself
+        // succeeds without moving anything, and the fill would be recorded all the same.
+        for trader_account in [&ctx.accounts.trader_input, &ctx.accounts.trader_output] {
+            require!(
+                trader_account.key() != curve.token_vault
+                    && trader_account.key() != curve.quote_vault,
+                CurveError::WrongAccount
+            );
+        }
         let hook_accounts = &ctx.remaining_accounts[1..];
 
         let buying = trade.input_index == QUOTE_INDEX;
@@ -489,6 +534,21 @@ pub mod bonding_curve {
         )?;
         let balance = token_balance(&ctx.accounts.token_vault)?;
         let clock = Clock::get()?;
+        if balance >= ctx.accounts.curve.total_supply {
+            // The curve opens only holding every unit of the mint: exactly its declared
+            // supply in its vault, plus transfer fees withheld in the vault or the mint,
+            // which nobody can withdraw. Otherwise units it never sold could be sold back or
+            // redeemed against its buyers' quote, and units beyond the declared supply would
+            // reach the leftover recipient at graduation outside the split and its vesting.
+            let supply = existing_mint_supply(&ctx.accounts.token_mint, clock.epoch)?;
+            let held = (balance as u128)
+                + withheld_fees_or_zero(&ctx.accounts.token_vault) as u128
+                + mint_withheld_fees(&ctx.accounts.token_mint)? as u128;
+            require!(
+                balance == ctx.accounts.curve.total_supply && held == supply as u128,
+                CurveError::UnsafeExistingMint
+            );
+        }
         let curve = &mut ctx.accounts.curve;
         curve.token_reserve = balance;
         if balance >= curve.total_supply {
@@ -612,13 +672,16 @@ pub mod bonding_curve {
     ///    (`pipeline_strategy_interface::trade_accounts`, with the new market's quote
     ///    vault as the input vault), then whatever the target's
     ///    `pipeline_resolve_accounts` lists for that trade;
-    /// 3. `sell_quote_accounts` accounts for a sell (token in, quote out), the same way.
+    /// 3. `sell_quote_accounts` accounts for a sell (token in, quote out), the same way;
+    /// 4. `market_info_accounts` accounts the target's `pipeline_market_info` reads after
+    ///    the new market state, passed read-only.
     pub fn graduate<'info>(
         ctx: Context<'info, Graduate<'info>>,
         max_rent_lamports: u64,
         hook_accounts: u8,
         buy_quote_accounts: u8,
         sell_quote_accounts: u8,
+        market_info_accounts: u8,
     ) -> Result<()> {
         let clock = Clock::get()?;
         let accounts = &ctx.accounts;
@@ -639,14 +702,17 @@ pub mod bonding_curve {
             curve.lp_recipient,
             CurveError::WrongAccount
         );
-        let quote_count = buy_quote_accounts as usize + sell_quote_accounts as usize;
+        let tail_count = buy_quote_accounts as usize
+            + sell_quote_accounts as usize
+            + market_info_accounts as usize;
         let seed_count = ctx
             .remaining_accounts
             .len()
-            .checked_sub(quote_count)
+            .checked_sub(tail_count)
             .ok_or(CurveError::WrongAccount)?;
-        let (seed_accounts, quote_accounts) = ctx.remaining_accounts.split_at(seed_count);
-        let (buy_accounts, sell_accounts) = quote_accounts.split_at(buy_quote_accounts as usize);
+        let (seed_accounts, tail) = ctx.remaining_accounts.split_at(seed_count);
+        let (buy_accounts, tail) = tail.split_at(buy_quote_accounts as usize);
+        let (sell_accounts, info_accounts) = tail.split_at(sell_quote_accounts as usize);
         let hook_count = hook_accounts as usize;
         require!(hook_count <= seed_count, CurveError::WrongAccount);
         let hooks = &seed_accounts[seed_count - hook_count..];
@@ -730,9 +796,13 @@ pub mod bonding_curve {
 
         // The target must create the market state now, not point at one that already
         // exists (lamports sent to the address in advance are fine).
+        // Nor may it be one of the curve's own signing PDAs: the target would then see its
+        // market state signed for, and assets held by it could never move again.
         require!(
             *accounts.new_market_state.owner == SYSTEM_PROGRAM_ID
-                && accounts.new_market_state.data_is_empty(),
+                && accounts.new_market_state.data_is_empty()
+                && accounts.new_market_state.key() != accounts.seed_authority.key()
+                && accounts.new_market_state.key() != accounts.rent_payer.key(),
             CurveError::WrongAccount
         );
 
@@ -803,7 +873,11 @@ pub mod bonding_curve {
             &Instruction {
                 program_id: target,
                 accounts: metas,
-                data: seed_request_data(seeded, &curve.target_seed_data),
+                data: seed_request_data(
+                    psi::discriminator::SEED_LIQUIDITY,
+                    seeded,
+                    &curve.target_seed_data,
+                ),
             },
             &infos,
             &[seed_signer, rent_signer],
@@ -825,18 +899,29 @@ pub mod bonding_curve {
             accounts.rent_payer.data_is_empty(),
             CurveError::TargetFailed
         );
-        let token_taken = token_escrow_before - token_balance(&accounts.token_escrow)?;
-        let quote_taken = quote_escrow_before - token_balance(&accounts.quote_escrow)?;
-        require!(token_taken > 0 && quote_taken > 0, CurveError::TargetFailed);
+        // The target must take the whole seed. Whatever it left would come back to the
+        // curve, where none of it belongs to anyone but the market: taking a sliver would
+        // let a target open a token market while the raise stayed behind.
+        let token_taken = token_escrow_before
+            .checked_sub(token_balance(&accounts.token_escrow)?)
+            .ok_or(CurveError::TargetFailed)?;
+        let quote_taken = quote_escrow_before
+            .checked_sub(token_balance(&accounts.quote_escrow)?)
+            .ok_or(CurveError::TargetFailed)?;
+        require!(
+            token_taken >= seeded[0] && quote_taken >= seeded[1],
+            CurveError::TargetFailed
+        );
 
         // The accounts after the per-mint ones are the caller's choice, not the creator's.
         // Bind the seed to the market: the vaults the target itself declares for the new
-        // market must be owned by a program address and have received what it took, so a
+        // market must be held by the new market state and have received the seed, so a
         // caller can't have a target that fills whichever accounts it is given send the
         // pool elsewhere.
         let new_sides = NewVaults {
             target: &accounts.target_program,
             market_state: &accounts.new_market_state,
+            info_accounts,
             seed_accounts,
             balances_before: &seed_balances_before,
             withheld_before: &seed_withheld_before,
@@ -849,12 +934,8 @@ pub mod bonding_curve {
         }
         .check(
             [
-                (
-                    &accounts.token_mint,
-                    curve.token_program,
-                    token_taken.min(seeded[0]),
-                ),
-                (&accounts.quote_mint, curve.quote_program, quote_taken),
+                (&accounts.token_mint, curve.token_program, seeded[0]),
+                (&accounts.quote_mint, curve.quote_program, seeded[1]),
             ],
             clock.epoch,
         )?;
@@ -876,10 +957,13 @@ pub mod bonding_curve {
                 quote_mint: curve.quote_mint,
                 token_program: curve.token_program,
                 quote_program: curve.quote_program,
-                sides: new_sides,
+                sides: new_sides.sides,
             };
-            let buy = new_market.quote(buy_accounts, true, math::probe_amount(seeded[1]))?;
-            let sell = new_market.quote(sell_accounts, false, math::probe_amount(seeded[0]))?;
+            // The price offered is the seed less the transfer fees charged on its way into
+            // the market's vaults, which no target can avoid.
+            let [token_offered, quote_offered] = new_sides.delivered;
+            let buy = new_market.quote(buy_accounts, true, math::probe_amount(quote_offered))?;
+            let sell = new_market.quote(sell_accounts, false, math::probe_amount(token_offered))?;
             let probes = math::Probes {
                 buy_quote_in: buy.amount_in,
                 buy_tokens_out: buy.amount_out,
@@ -887,7 +971,12 @@ pub mod bonding_curve {
                 sell_quote_out: sell.amount_out,
             };
             require!(
-                math::mid_price_within(seeded[1], seeded[0], &probes, curve.price_tolerance_bps),
+                math::mid_price_within(
+                    quote_offered,
+                    token_offered,
+                    &probes,
+                    curve.price_tolerance_bps
+                ),
                 CurveError::PoolOffPrice
             );
         }
@@ -1178,6 +1267,13 @@ impl InitParams {
         require!(
             self.graduation_reward as u128 * BPS as u128
                 <= self.graduation_threshold as u128 * MAX_GRADUATION_REWARD_BPS as u128,
+            CurveError::BadInitData
+        );
+        // With the largest fees (5% curve fee and a 90% launch fee) buyers pay up to 20
+        // times the threshold, all of it held in one quote vault, so that must fit in a
+        // token account or the curve could become impossible to complete.
+        require!(
+            self.graduation_threshold as u128 * MAX_FEE_MULTIPLE <= u64::MAX as u128,
             CurveError::BadInitData
         );
         if let Launch::NewMint {
@@ -1569,10 +1665,21 @@ struct MarketSide {
     vault: Pubkey,
 }
 
+/// What [`NewVaults::check`] established about the new market.
+struct CheckedVaults {
+    /// Where the token and the quote sit in the market.
+    sides: [MarketSide; 2],
+    /// The token and quote seed less the transfer fees withheld on their way into the
+    /// vaults.
+    delivered: [u64; 2],
+}
+
 /// The new market's vaults, bound to the seed after `pipeline_seed_liquidity`.
 struct NewVaults<'a, 'info> {
     target: &'a AccountInfo<'info>,
     market_state: &'a AccountInfo<'info>,
+    /// Further accounts the target's `pipeline_market_info` reads, after the market state.
+    info_accounts: &'a [AccountInfo<'info>],
     /// The target's own seed accounts, which must include its vaults.
     seed_accounts: &'a [AccountInfo<'info>],
     /// Their token balances just before seeding.
@@ -1587,15 +1694,17 @@ impl<'info> NewVaults<'_, 'info> {
     /// Calls the target's read-only `pipeline_market_info` on the new market and returns
     /// where it lists the token and the quote mint, and the vaults it declares for them.
     /// The market may list its mints in any order and may have others besides, and may
-    /// declare a fee mint. `sides` are each mint, its token program and how much of what
-    /// the target took from its escrow must reach the vault.
+    /// declare a fee mint. `sides` are each mint, its token program and the seed that must
+    /// reach the vault.
     ///
+    /// The market info must pass the router's own checks (2 to `MAX_MARKET_MINTS` distinct
+    /// mints, a vault for each, a fee mint among them), so the market can be registered.
     /// Each vault must be:
     /// - one of the target's seed accounts (the only accounts it could have filled);
-    /// - a token account of that mint;
-    /// - owned (as a token account) by a program address, not a wallet: an honest market
-    ///   holds its vaults under its own PDA, while a target that adopts whatever accounts
-    ///   the caller names would declare the caller's own;
+    /// - an initialised token account of that mint (decoded as the token program does);
+    /// - held by the new market state, with no delegate and no close authority. An honest
+    ///   market holds its vaults itself, while a target that adopts whatever accounts the
+    ///   caller names would declare accounts someone else controls;
     /// - credited with at least the required amount, counting the transfer fees withheld
     ///   in it during seeding, in any number of transfers. The fees counted are at most
     ///   the mint's uncapped rate on the required amount (plus one unit of rounding for a
@@ -1606,34 +1715,48 @@ impl<'info> NewVaults<'_, 'info> {
         &self,
         sides: [(&AccountInfo<'info>, Pubkey, u64); 2],
         epoch: u64,
-    ) -> Result<[MarketSide; 2]> {
+    ) -> Result<CheckedVaults> {
         // Clear the seed result, so market info that sets no return data can't be read
         // as some.
         set_return_data(&[]);
+        let mut metas = Vec::with_capacity(1 + self.info_accounts.len());
+        let mut infos = Vec::with_capacity(2 + self.info_accounts.len());
+        metas.push(AccountMeta::new_readonly(self.market_state.key(), false));
+        infos.push(self.market_state.clone());
+        for account in self.info_accounts {
+            metas.push(AccountMeta::new_readonly(account.key(), false));
+            infos.push(account.clone());
+        }
+        infos.push(self.target.clone());
         invoke(
             &Instruction {
                 program_id: self.target.key(),
-                accounts: vec![AccountMeta::new_readonly(self.market_state.key(), false)],
+                accounts: metas,
                 data: psi::discriminator::MARKET_INFO.to_vec(),
             },
-            &[self.market_state.clone(), self.target.clone()],
+            &infos,
         )?;
         let (program, data) = get_return_data().ok_or(CurveError::BadMarketInfo)?;
         require_keys_eq!(program, self.target.key(), CurveError::BadMarketInfo);
         // Decoded as the router does: a bare `MarketInfo`, or one followed by the
         // market's fee mint.
-        let (info, _fee_mint) = psi::decode_market_info(&data).ok_or(CurveError::BadMarketInfo)?;
+        let (info, fee_mint) = psi::decode_market_info(&data).ok_or(CurveError::BadMarketInfo)?;
         require!(
             info.mints.len() >= 2
                 && info.mints.len() <= psi::MAX_MARKET_MINTS
-                && info.vaults.len() == info.mints.len(),
+                && info.vaults.len() == info.mints.len()
+                && fee_mint.is_none_or(|index| (index as usize) < info.mints.len()),
             CurveError::BadMarketInfo
         );
+        for (i, mint) in info.mints.iter().enumerate() {
+            require!(!info.mints[..i].contains(mint), CurveError::BadMarketInfo);
+        }
 
         let mut found = [MarketSide {
             index: 0,
             vault: Pubkey::default(),
         }; 2];
+        let mut delivered = [0u64; 2];
         for (i, (mint, token_program, required)) in sides.into_iter().enumerate() {
             let index = info
                 .mints
@@ -1652,18 +1775,21 @@ impl<'info> NewVaults<'_, 'info> {
                 .ok_or(CurveError::SeedNotDelivered)?;
             let account = &self.seed_accounts[position];
             require_keys_eq!(*account.owner, token_program, CurveError::SeedNotDelivered);
-            let (balance, authority) = {
+            // Decoded in full (both token programs share this layout): an initialised token
+            // account, never a multisig or another account whose bytes merely look like one.
+            let balance = {
                 let data = account.try_borrow_data()?;
+                let state = StateWithExtensions::<spl_token_2022::state::Account>::unpack(&data)
+                    .map_err(|_| error!(CurveError::SeedNotDelivered))?;
+                require_keys_eq!(state.base.mint, mint.key(), CurveError::SeedNotDelivered);
                 require!(
-                    data.len() >= 72 && data[..32] == mint.key.to_bytes(),
-                    CurveError::SeedNotDelivered
+                    state.base.owner == self.market_state.key()
+                        && state.base.delegate.is_none()
+                        && state.base.close_authority.is_none(),
+                    CurveError::VaultOwnedByWallet
                 );
-                (
-                    u64::from_le_bytes(data[64..72].try_into().unwrap()),
-                    Pubkey::new_from_array(data[32..64].try_into().unwrap()),
-                )
+                state.base.amount
             };
-            require!(!authority.is_on_curve(), CurveError::VaultOwnedByWallet);
             let received = balance
                 .checked_sub(self.balances_before[position])
                 .ok_or(CurveError::SeedNotDelivered)?;
@@ -1679,8 +1805,12 @@ impl<'info> NewVaults<'_, 'info> {
                 index: index as u8,
                 vault,
             };
+            delivered[i] = required.saturating_sub(fees);
         }
-        Ok(found)
+        Ok(CheckedVaults {
+            sides: found,
+            delivered,
+        })
     }
 }
 
@@ -1845,12 +1975,12 @@ fn borsh_encode<T: AnchorSerialize>(value: &T) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
-/// `pipeline_seed_liquidity`'s instruction data for a [`psi::SeedRequest`] of `amounts`
-/// (token, then quote) and `data`, encoded straight from the curve's seed data rather than
-/// from a copy of it.
-fn seed_request_data(amounts: [u64; 2], data: &[u8]) -> Vec<u8> {
+/// Instruction data of `pipeline_seed_liquidity` or `pipeline_check_seed` (by
+/// `discriminator`) for a [`psi::SeedRequest`] of `amounts` (token, then quote) and `data`,
+/// encoded straight from the curve's seed data rather than from a copy of it.
+fn seed_request_data(discriminator: [u8; 8], amounts: [u64; 2], data: &[u8]) -> Vec<u8> {
     let mut encoded = Vec::with_capacity(8 + 4 + 16 + 4 + data.len());
-    encoded.extend_from_slice(&psi::discriminator::SEED_LIQUIDITY);
+    encoded.extend_from_slice(&discriminator);
     encoded.extend_from_slice(&(amounts.len() as u32).to_le_bytes());
     for amount in amounts {
         encoded.extend_from_slice(&amount.to_le_bytes());
@@ -1858,6 +1988,61 @@ fn seed_request_data(amounts: [u64; 2], data: &[u8]) -> Vec<u8> {
     encoded.extend_from_slice(&(data.len() as u32).to_le_bytes());
     encoded.extend_from_slice(data);
     encoded
+}
+
+/// Calls the target's read-only `pipeline_check_seed` with `amounts` (token, then quote)
+/// and the curve's seed data. Mints and token programs are in the order graduation passes
+/// them, then every extra account the launcher passed. Nothing signs and nothing is
+/// writable, whatever the launch transaction marks, so the target can only read and
+/// answer. Its refusal is its own error.
+fn check_target_accepts_seed<'info>(
+    accounts: &InitMarket<'info>,
+    extra_accounts: &[AccountInfo<'info>],
+    target: &Pubkey,
+    amounts: [u64; 2],
+    seed_data: &[u8],
+) -> Result<()> {
+    let fixed = [
+        accounts.token_mint.to_account_info(),
+        accounts.token_program.to_account_info(),
+        accounts.quote_mint.to_account_info(),
+        accounts.quote_token_program.to_account_info(),
+    ];
+    // Sized once: the heap is a bump allocator that never frees, so a list that grows
+    // leaves each smaller copy behind.
+    let mut metas = Vec::with_capacity(fixed.len() + extra_accounts.len());
+    let mut infos = Vec::with_capacity(fixed.len() + extra_accounts.len() + 1);
+    for account in fixed.iter().chain(extra_accounts) {
+        metas.push(AccountMeta::new_readonly(account.key(), false));
+        infos.push(account.clone());
+    }
+    infos.push(accounts.target_program.to_account_info());
+    invoke(
+        &Instruction {
+            program_id: *target,
+            accounts: metas,
+            data: seed_request_data(psi::discriminator::CHECK_SEED, amounts, seed_data),
+        },
+        &infos,
+    )?;
+    Ok(())
+}
+
+/// What arrives when `amount` of `mint` is transferred in `epoch`: `amount` less the
+/// mint's Token-2022 transfer fee, if it has one.
+fn amount_after_transfer_fee(mint: &AccountInfo, amount: u64, epoch: u64) -> Result<u64> {
+    if *mint.owner != spl_token_2022::ID {
+        return Ok(amount);
+    }
+    let data = mint.try_borrow_data()?;
+    let state = StateWithExtensions::<spl_token_2022::state::Mint>::unpack(&data)?;
+    let Ok(config) = state.get_extension::<TransferFeeConfig>() else {
+        return Ok(amount);
+    };
+    let fee = config
+        .calculate_epoch_fee(epoch, amount)
+        .ok_or(CurveError::BadInitData)?;
+    Ok(amount - fee)
 }
 
 fn token_balance(account: &AccountInfo) -> Result<u64> {
@@ -1916,6 +2101,72 @@ fn withheld_fees_or_zero(account: &AccountInfo) -> u64 {
     state
         .get_extension::<TransferFeeAmount>()
         .map_or(0, |amount| u64::from(amount.withheld_amount))
+}
+
+/// The supply of an existing mint a curve may launch, if it is one: no mint authority (so
+/// the supply is fixed) and no freeze authority, and among Token-2022 extensions only ones
+/// that can't create, seize or freeze units. A transfer hook is allowed: it can refuse
+/// transfers, which is flagged to buyers rather than refused. A transfer fee must have no
+/// authorities (its rate can't change and withheld fees can't be withdrawn into
+/// circulation) and no change still to come. Unknown extensions are refused.
+fn existing_mint_supply(mint: &AccountInfo, epoch: u64) -> Result<u64> {
+    let data = mint.try_borrow_data()?;
+    let state = StateWithExtensions::<spl_token_2022::state::Mint>::unpack(&data)
+        .map_err(|_| error!(CurveError::UnsafeExistingMint))?;
+    require!(
+        state.base.mint_authority.is_none() && state.base.freeze_authority.is_none(),
+        CurveError::UnsafeExistingMint
+    );
+    let extensions = state
+        .get_extension_types()
+        .map_err(|_| error!(CurveError::UnsafeExistingMint))?;
+    for extension in extensions {
+        let allowed = match extension {
+            ExtensionType::MetadataPointer
+            | ExtensionType::TokenMetadata
+            | ExtensionType::GroupPointer
+            | ExtensionType::TokenGroup
+            | ExtensionType::GroupMemberPointer
+            | ExtensionType::TokenGroupMember
+            | ExtensionType::InterestBearingConfig
+            | ExtensionType::ScaledUiAmount
+            | ExtensionType::MintCloseAuthority => true,
+            // A hook program decides every transfer and could refuse holders' transfers
+            // after graduation. Allowed by design (decision 89): the API and SDK flag every
+            // hooked mint (`transfer-hook`, and `transfer-hook-authority` if it can change).
+            ExtensionType::TransferHook => true,
+            // The fee in force must be the fee forever: a change scheduled before the
+            // authority was dropped would still take effect (up to 100%, which would trap
+            // every unit sold).
+            ExtensionType::TransferFeeConfig => {
+                state.get_extension::<TransferFeeConfig>().is_ok_and(|fee| {
+                    Option::<Pubkey>::from(fee.transfer_fee_config_authority).is_none()
+                        && Option::<Pubkey>::from(fee.withdraw_withheld_authority).is_none()
+                        && (u64::from(fee.newer_transfer_fee.epoch) <= epoch
+                            || (fee.newer_transfer_fee.transfer_fee_basis_points
+                                == fee.older_transfer_fee.transfer_fee_basis_points
+                                && fee.newer_transfer_fee.maximum_fee
+                                    == fee.older_transfer_fee.maximum_fee))
+                })
+            }
+            _ => false,
+        };
+        require!(allowed, CurveError::UnsafeExistingMint);
+    }
+    Ok(state.base.supply)
+}
+
+/// Transfer fees withheld in a Token-2022 mint (harvested from its accounts); 0 for SPL
+/// Token mints and mints without a transfer fee.
+fn mint_withheld_fees(mint: &AccountInfo) -> Result<u64> {
+    if *mint.owner != spl_token_2022::ID {
+        return Ok(0);
+    }
+    let data = mint.try_borrow_data()?;
+    let state = StateWithExtensions::<spl_token_2022::state::Mint>::unpack(&data)?;
+    Ok(state
+        .get_extension::<TransferFeeConfig>()
+        .map_or(0, |config| u64::from(config.withheld_amount)))
 }
 
 /// The mint of `account` if it is a token account of either token program (not a mint or
@@ -1993,7 +2244,8 @@ fn transfer_checked<'info>(
 // ---------------------------------------------------------------------------------------
 
 /// Accounts passed by the router to `pipeline_init_market`: the four fixed accounts,
-/// then this strategy's own.
+/// then this strategy's own, then any accounts the target's `pipeline_check_seed` reads
+/// (passed to it read-only).
 #[derive(Accounts)]
 pub struct InitMarket<'info> {
     pub market_signer: Signer<'info>,
@@ -2017,6 +2269,10 @@ pub struct InitMarket<'info> {
     pub token_program: Interface<'info, TokenInterface>,
     pub quote_token_program: Interface<'info, TokenInterface>,
     pub associated_token_program: Program<'info, AssociatedToken>,
+    /// CHECK: the launch's graduation target; checked in the handler.
+    pub target_program: UncheckedAccount<'info>,
+    /// CHECK: the router's registration of the target; checked in the handler.
+    pub target_registration: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
@@ -2105,8 +2361,9 @@ pub struct ClaimCreatorFees<'info> {
     /// CHECK: matched against the curve.
     #[account(mut)]
     pub quote_vault: UncheckedAccount<'info>,
-    /// CHECK: any token account of the quote mint; the token program checks it.
-    #[account(mut)]
+    /// CHECK: any token account of the quote mint but the vault itself (a transfer to
+    /// itself would move nothing); the token program checks it.
+    #[account(mut, constraint = destination.key() != quote_vault.key() @ CurveError::WrongAccount)]
     pub destination: UncheckedAccount<'info>,
     pub quote_token_program: Interface<'info, TokenInterface>,
 }
@@ -2134,8 +2391,9 @@ pub struct ClaimAllocation<'info> {
     /// CHECK: matched against the curve.
     #[account(mut)]
     pub token_vault: UncheckedAccount<'info>,
-    /// CHECK: any token account of the token mint; the token program checks it.
-    #[account(mut)]
+    /// CHECK: any token account of the token mint but the vault itself (a transfer to
+    /// itself would move nothing); the token program checks it.
+    #[account(mut, constraint = destination.key() != token_vault.key() @ CurveError::WrongAccount)]
     pub destination: UncheckedAccount<'info>,
     pub token_program: Interface<'info, TokenInterface>,
 }
@@ -2156,8 +2414,9 @@ pub struct ClaimLeftover<'info> {
     /// CHECK: matched against the curve.
     #[account(mut)]
     pub token_vault: UncheckedAccount<'info>,
-    /// CHECK: any token account of the token mint; the token program checks it.
-    #[account(mut)]
+    /// CHECK: any token account of the token mint but the vault itself (a transfer to
+    /// itself would move nothing); the token program checks it.
+    #[account(mut, constraint = destination.key() != token_vault.key() @ CurveError::WrongAccount)]
     pub destination: UncheckedAccount<'info>,
     pub token_program: Interface<'info, TokenInterface>,
 }
@@ -2185,12 +2444,13 @@ pub struct Redeem<'info> {
     /// CHECK: matched against the curve.
     #[account(mut)]
     pub quote_vault: UncheckedAccount<'info>,
-    /// CHECK: the holder's token account; the token program checks it and the holder's
-    /// signature.
-    #[account(mut)]
+    /// CHECK: the holder's token account (never the vault); the token program checks it
+    /// and the holder's signature.
+    #[account(mut, constraint = holder_token.key() != token_vault.key() @ CurveError::WrongAccount)]
     pub holder_token: UncheckedAccount<'info>,
-    /// CHECK: any token account of the quote mint; the token program checks it.
-    #[account(mut)]
+    /// CHECK: any token account of the quote mint but the vault itself; the token program
+    /// checks it.
+    #[account(mut, constraint = destination.key() != quote_vault.key() @ CurveError::WrongAccount)]
     pub destination: UncheckedAccount<'info>,
     pub token_program: Interface<'info, TokenInterface>,
     pub quote_token_program: Interface<'info, TokenInterface>,
@@ -2237,8 +2497,9 @@ pub struct Graduate<'info> {
     pub rent_payer: UncheckedAccount<'info>,
     /// CHECK: matched against the curve's LP policy.
     pub lp_recipient: UncheckedAccount<'info>,
-    /// CHECK: any token account of the quote mint; the token program checks it.
-    #[account(mut)]
+    /// CHECK: any token account of the quote mint but the curve's vault; the token program
+    /// checks it.
+    #[account(mut, constraint = reward_account.key() != quote_vault.key() @ CurveError::WrongAccount)]
     pub reward_account: UncheckedAccount<'info>,
     /// CHECK: the curve's target; checked in the handler.
     pub target_program: UncheckedAccount<'info>,
@@ -2293,7 +2554,7 @@ pub enum CurveError {
     WrongQuoteVault,
     #[msg("Refunds are not open: the curve is still trading without a passed deadline, within its graduation window, or graduated")]
     RefundsNotOpen,
-    #[msg("A vault the new market declares is owned by a wallet, not a program address")]
+    #[msg("A vault the new market declares isn't held by the new market state alone (it has another owner, a delegate or a close authority)")]
     VaultOwnedByWallet,
     #[msg("The curve's deadline has passed: trading is closed and it refunds instead")]
     TradingClosed,
@@ -2301,6 +2562,8 @@ pub enum CurveError {
     NothingToRedeem,
     #[msg("More tokens would be redeemed than the curve sold")]
     RedemptionsExceedSold,
+    #[msg("An existing mint must have no mint or freeze authority, no extension that can create, seize or freeze units or change its transfer fee, and exactly its declared supply in the curve")]
+    UnsafeExistingMint,
 }
 
 #[cfg(test)]
@@ -2315,10 +2578,15 @@ mod tests {
                 amounts: amounts.to_vec(),
                 data: data.clone(),
             };
-            assert_eq!(
-                seed_request_data(amounts, &data),
-                psi::instruction_data(psi::discriminator::SEED_LIQUIDITY, &request)
-            );
+            for discriminator in [
+                psi::discriminator::SEED_LIQUIDITY,
+                psi::discriminator::CHECK_SEED,
+            ] {
+                assert_eq!(
+                    seed_request_data(discriminator, amounts, &data),
+                    psi::instruction_data(discriminator, &request)
+                );
+            }
         }
     }
 }
