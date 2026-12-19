@@ -1,6 +1,57 @@
 # Audits: bonding curve
 
-Two audits of this curve have been summarised here: the HackHack audit of version 1.2, whose fixes are version 1.3 (below), and the curve-only Stronghold of Security audit of version 1.1 ([further down](#version-11-stronghold-of-security-audit)).
+Three audits of this curve have been summarised here: the Stronghold of Security audit of version 1.3 and the Pipeline router, whose fixes are version 1.4 (below); the HackHack audit of version 1.2, whose fixes are version 1.3 ([further down](#version-13-the-hackhack-audit-of-version-12)); and the curve-only Stronghold of Security audit of version 1.1 ([further down](#version-11-stronghold-of-security-audit)).
+
+## Version 1.4: Stronghold of Security audit of version 1.3 and the router
+
+A [Stronghold of Security](https://github.com/MetalLegBob/solana-vibes-kit) audit (December 2026) of the Pipeline router and curve version 1.3 together, with the strategy interface and `crates/pipeline-curve-math`. Version 1.4 takes the approved fixes for its curve findings. The curve account's layout and discriminator are unchanged, `Cancelled` is a new last status and `graduate` gains one account, so version 1.3 curves keep working.
+
+**Method.** Eleven context reviewers, including economic-model and composition lenses, produced 90 hypotheses. A novelty check against the earlier audits kept 54, and each was settled with a LiteSVM test through the real Pipeline router where it could be tested. Graduation targets and transfer hooks were treated as arbitrary, possibly hostile code. What the creator chooses (the target, hooks, fees, deadline and quote token) was rated as the creator's choice: damage that flows only from it is low or informational. What a third party can do cheaply to an honest launch was rated highest.
+
+**Result: no critical or high findings.** Across everything in scope, 3 medium, 12 low and 8 informational. The router came through cleanly: no finding lets anyone take a trader's funds, Pipeline's fees or another strategy's liquidity through it. The findings below are the curve's. Each code fix has a test in Pipeline's test suite, through the real router, beside the honest path. The one exception is the fee-account check on a third or fourth mint (H013), which no test target can reach at graduation; its token and quote halves are tested.
+
+### Medium findings
+
+| Id | Finding | Fix |
+|---|---|---|
+| H015 | **One lamport could force a refund.** Graduation seeded whatever the vaults held, so a gift to a completed curve's quote vault (one lamport of wrapped SOL, then a permissionless sync) raised the opening price above the price the launch check had offered. A target that accepts only a range then refused every graduation, and after 3 days the curve refunded. | **Fixed.** Graduation seeds from the curve's records: quote `min(raised + launch fees, quote vault − creator fees) − reward`, tokens `min(token vault, total_supply − sold) − unclaimed allocation`. Gifts can't change the seed. After graduation, every quote unit left in the vault, gifts included, goes to the fee recipient; token gifts join the leftover. |
+| H016 | **The gift paid for itself.** At one average refund rate, a holder of 81% of the tokens sold who sent that lamport got back 23.7 SOL more than they paid, and a later buyer 24.4 SOL less. | **Fixed** by removing the trigger (H015). The average rate itself is accepted, as before. |
+| H001 | **A buy just before a deadline could take earlier holders' refunds.** The first `redeem` after a deadline shared the whole vault, launch fees and gifts included, between the tokens sold, while trading stayed open until the second before. With launch fees in the vault the rate could be above the curve's ask: a buy one second before the deadline redeemed for 19.5% more than it cost, out of the earlier holders' refunds. | **Fixed.** A curve that reaches its deadline refunds the quote raised only, so the rate is the average price paid, never above a last-second buy's price. Launch fees and gifts go to the fee recipient, who can claim them once the deadline has passed, before or after anyone redeems. A curve whose graduation window closes still refunds everything in the vault but the creator's fees. |
+
+### Low findings
+
+| Id | Finding | Status |
+|---|---|---|
+| H006 | A target that lets a market state address recur could graduate into an address Pipeline had already recorded. Router records are permanent, so the new market could never be registered, and refunds were closed. | **Fixed:** `graduate` takes the router's record address for the new market, `["market", target, new_market_state]`, and refuses unless it holds no data (`MarketAlreadyRecorded`). |
+| H011 | An existing-token curve waiting for funds had no exit. Deposits were locked for good if the curve could never open: a version 1.2 curve whose mint has an extension 1.3 refuses, or a transfer-fee token funded in several parts (each part's fee rounds up, so the vault ends short of `total_supply` with the whole supply inside). | **Fixed:** `cancel_launch`, signed by the leftover recipient, moves every deposit to a token account of the mint and sets the curve to `Cancelled`. Nobody can have bought before opening; depositors trust the leftover recipient, which is documented. |
+| H019 | The launch check used the quote's transfer fee at the launch epoch, so a higher fee already scheduled delivered 2% less at graduation than was checked. | **Fixed:** the check offers each side after the higher of the mint's current and scheduled fee. |
+| H023 | A target that is also the token's or the quote's transfer-hook program passed the read-only check but could never take the seed: the runtime refuses the hook re-entering the target. | **Fixed:** refused at launch (`TargetIsTransferHook`). A hook authority can still point the hook at the target later, an accepted issuer power. |
+| H040 | A hook whose extra accounts depend on the amount went stale after a one-unit gift, so graduation became a race against donors. | **Fixed** with H015: the amounts no longer depend on gifts. |
+| H045 | On an existing token, the pool tokens the graduation reward's quote would have been paired with went to the leftover recipient, so a creator who was both took about twice the reward's 1% cap (1.98% of the threshold in the test). | **Fixed:** those tokens stay in the curve for good, as on a new token, where they are burned. |
+| H076 | A wrapped-SOL account's rent reserve is fixed when it is created, so if rent rises (a pending runtime proposal), draining a curve's quote vault fails. That would block graduation of every fee-free SOL curve, the last `redeem` and `claim_creator_fees`. | **Fixed** for `graduate`, which tops the vault up from the caller. Documented for the last `redeem` and `claim_creator_fees`: send the vault the shortfall first. |
+| H017 | Launch fees join the seed, so a launch with launch fees opens above the checked price, and a target with an upper bound can refuse. | **Accepted and documented.** Launch fees still go into the pool; targets must accept any seed at least as large as the checked one, at the checked price or above. |
+| H084 | The strategy guide told target authors that graduation offers the checked seed's price, which led them toward bounded targets that any drift refuses. | **Documented:** Pipeline's strategy guide and this README now tell targets to accept any seed at least as large as the checked one, with no maximum, range or price band. |
+| H021 | A target whose check answers `Ok` without looking (a native program that accepts any unknown instruction, possibly immutable) passes the launch check. In the test the launcher bought first and, after the refund, made 197.5%. | **Accepted and documented.** Only the creator chooses the target. A required positive acknowledgement was not adopted. |
+| H046 | Until the second before a deadline a holder can sell back at the curve's bid, which can be well above the refund rate, so holders who sell first do better than those who wait for the refund. | **Accepted and documented.** No on-chain change removes this while the curve trades both ways. "The same rate" now means the same among those who redeem. |
+
+### Informational
+
+| Id | Finding | Status |
+|---|---|---|
+| H085 | The docs promised that a launch its target would refuse never raises money. The check only shows that the target accepts one seed. | **Documented:** the README's "What the launch check shows" lists what can still end in a refund. |
+| H013 | The router refuses a market vault that is the market's own fee account, but graduation didn't check that for a third or fourth mint, so a hostile target could graduate into a market the router won't record. | **Fixed:** refused for every mint but the token and the quote (`VaultIsFeeAccount`); those two were already refused by the vault-holder check. |
+| H018 | An exact-out completion leaves a few tokens unsold, so the seed's price is very slightly below the checked one. | **Documented** for target authors. |
+| H028 | An existing token's launch check can be months old when its curve opens. | **Documented;** `cancel_launch` gives such a launch an exit. |
+| H080 | A mint with a close authority and a supply of 0 (at launch, or burned to 0 before funding) can be closed and recreated with other decimals or a higher transfer fee before the curve opens, making the launch check stale. The README's "useless while the supply is nonzero" was too broad. | **Documented** and corrected. A mint launched with a supply of 0 can be cancelled. |
+
+### Found along the way
+
+- **Metadata totalling 37 bytes couldn't launch.** Token-2022 pads a mint whose length would equal a multisig's (355 bytes) by two bytes, and the curve didn't fund them. **Fixed.**
+- **Pools too small for the price check.** With gifts out of the seed, nothing can rescue a pool so small that the price check's rounding alone fails it, so such a launch could only refund. **Fixed:** with the check on, a launch is refused unless each side of the least pool is at least `20,000,000 / price_tolerance_bps` raw units, rounded up: 200,000 at the default 1% (`PoolTooSmallForPriceCheck`).
+- **A version 1.2 curve keeps version 1.2's issuer limit.** Version 1.3's existing-token checks run at setup and opening only, so a 1.2 curve that had already opened while its mint kept a mint authority still lets the issuer mint and redeem first, within the cap. **Documented.**
+- **Limits the launch check can't see:** seeding's call depth, compute and the 64-entry instruction trace (a hook that makes 7 or more calls per transfer can't graduate into the example pool), and a hook that refuses only the transfer into graduation's escrow. **Accepted and documented**, as the creator's or the hook authority's choices.
+- **The 3-day window and the deadline are cluster clock time,** so an outage shortens the window. **Documented.**
+
 
 ## Version 1.3: the HackHack audit of version 1.2
 

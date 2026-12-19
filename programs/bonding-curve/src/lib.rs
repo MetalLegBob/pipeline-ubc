@@ -42,6 +42,7 @@ use anchor_spl::token_2022::spl_token_2022::{
     self,
     extension::{
         transfer_fee::{TransferFeeAmount, TransferFeeConfig},
+        transfer_hook::TransferHook,
         BaseStateWithExtensions, ExtensionType, StateWithExtensions,
     },
     instruction::AuthorityType,
@@ -82,6 +83,11 @@ pub const MAX_SYMBOL: usize = 10;
 pub const MAX_URI: usize = 128;
 /// A price tolerance of 100% turns graduation's price check off.
 pub const MAX_PRICE_TOLERANCE_BPS: u16 = 10_000;
+/// With the price check on, each side of the least pool must be at least this divided by
+/// the tolerance in basis points, in raw units: 200,000 at the default 1%. The probes are
+/// then at least 200 units, and the probes' rounding moves the mid price by at most about
+/// a quarter of the tolerance.
+pub const PRICE_CHECK_SIDE_FACTOR: u64 = 20_000_000;
 /// The curve account's discriminator, `sha256("account:CurveV1_2")[..8]`. Earlier curve
 /// accounts carry `sha256("account:Curve")[..8]` (version 1) or
 /// `sha256("account:CurveV1_1")[..8]`; their layouts differ, so they must never decode as
@@ -92,6 +98,8 @@ const BPS: u64 = 10_000;
 /// Gross quote paid per unit raised at the highest combined fee (95%).
 const MAX_FEE_MULTIPLE: u128 =
     BPS as u128 / (BPS as u128 - MAX_CURVE_FEE_BPS as u128 - MAX_LAUNCH_FEE_BPS as u128);
+/// The length of an SPL multisig account.
+const MULTISIG_LEN: usize = 355;
 const SYSTEM_PROGRAM_ID: Pubkey = Pubkey::from_str_const("11111111111111111111111111111111");
 
 #[program]
@@ -167,6 +175,17 @@ pub mod bonding_curve {
                 shape.graduation_tokens + shape.leftover,
             )
             .ok_or(CurveError::BadSplit)?;
+        // Graduation's price check probes the new pool with 0.1% of each side, and the
+        // pool rounds each answer by up to a unit. On a small pool rounding alone can put
+        // the mid price outside the tolerance, and no graduation could ever pass. With the
+        // check on, each side must be large enough for rounding to stay well inside it.
+        if params.price_tolerance_bps < MAX_PRICE_TOLERANCE_BPS {
+            let least_side = PRICE_CHECK_SIDE_FACTOR.div_ceil(params.price_tolerance_bps as u64);
+            require!(
+                least_pool_quote >= least_side && least_pool_tokens >= least_side,
+                CurveError::PoolTooSmallForPriceCheck
+            );
+        }
 
         // The curve account.
         let bump_seed = [bump];
@@ -283,19 +302,31 @@ pub mod bonding_curve {
             Status::AwaitingFunds
         };
 
+        // The runtime refuses a transfer hook that re-enters the program running it, so a
+        // target that is the token's or the quote's transfer hook could never move the seed.
+        for mint in [
+            accounts.token_mint.to_account_info(),
+            accounts.quote_mint.to_account_info(),
+        ] {
+            require!(
+                transfer_hook_program(&mint)? != Some(params.target_program),
+                CurveError::TargetIsTransferHook
+            );
+        }
+
         // The target must accept the seed now, or a launch it would refuse at graduation
         // raises money that can only be refunded. It is offered the least graduation can
-        // offer, as it would arrive in the escrows (less any transfer fee).
+        // offer, as it would arrive in the escrows (less any transfer fee, at the higher of
+        // the fee in force and one scheduled to take effect later).
         check_target_accepts_seed(
             accounts,
             ctx.remaining_accounts,
             &params.target_program,
             [
-                amount_after_transfer_fee(&accounts.token_mint, least_pool_tokens, clock.epoch)?,
-                amount_after_transfer_fee(
+                least_amount_after_transfer_fee(&accounts.token_mint, least_pool_tokens)?,
+                least_amount_after_transfer_fee(
                     &accounts.quote_mint.to_account_info(),
                     least_pool_quote,
-                    clock.epoch,
                 )?,
             ],
             &params.target_seed_data,
@@ -560,10 +591,49 @@ pub mod bonding_curve {
         Ok(())
     }
 
+    /// Custom action for existing-mint launches that haven't opened: the leftover
+    /// recipient cancels the launch and takes back everything deposited so far. Nobody can
+    /// have bought from a curve that hasn't opened. Anyone can deposit, though, and the
+    /// whole vault goes to the leftover recipient, so whoever funds a launch trusts its
+    /// leftover recipient with the deposit until the curve opens. The
+    /// curve is closed for good. Remaining accounts are transfer-hook accounts.
+    pub fn cancel_launch<'info>(ctx: Context<'info, CancelLaunch<'info>>) -> Result<()> {
+        require!(
+            ctx.accounts.curve.status == Status::AwaitingFunds,
+            CurveError::WrongStatus
+        );
+        let amount = token_balance(&ctx.accounts.token_vault)?;
+        if amount > 0 {
+            let curve = &ctx.accounts.curve;
+            let bump = [curve.bump];
+            let seeds = curve.signer_seeds(&bump);
+            transfer_checked(
+                &ctx.accounts.token_program,
+                &ctx.accounts.token_vault,
+                &ctx.accounts.token_mint,
+                &ctx.accounts.destination,
+                &ctx.accounts.curve.to_account_info(),
+                ctx.remaining_accounts,
+                amount,
+                &[&seeds[..]],
+            )?;
+        }
+        let balance = token_balance(&ctx.accounts.token_vault)?;
+        let curve = &mut ctx.accounts.curve;
+        curve.status = Status::Cancelled;
+        curve.token_reserve = balance;
+        Ok(())
+    }
+
     /// Custom action: the fee recipient withdraws the curve fees collected so far.
     /// Remaining accounts are transfer-hook accounts.
     pub fn claim_creator_fees<'info>(ctx: Context<'info, ClaimCreatorFees<'info>>) -> Result<()> {
-        let amount = ctx.accounts.curve.creator_fees;
+        // A curve past its deadline owes the fee recipient its launch fees and donations
+        // too, even if nobody ever redeems (the first `redeem` would book them otherwise).
+        let now = Clock::get()?.unix_timestamp;
+        let quote_vault_balance = token_balance(&ctx.accounts.quote_vault)?;
+        let past_deadline_extra = ctx.accounts.curve.deadline_extra(quote_vault_balance, now);
+        let amount = ctx.accounts.curve.creator_fees + past_deadline_extra;
         if amount > 0 {
             let curve = &ctx.accounts.curve;
             let bump = [curve.bump];
@@ -582,6 +652,10 @@ pub mod bonding_curve {
         let balance = token_balance(&ctx.accounts.quote_vault)?;
         let curve = &mut ctx.accounts.curve;
         curve.creator_fees = 0;
+        if past_deadline_extra > 0 {
+            // Paid out with the rest: the vault now holds the quote raised only.
+            curve.launch_fees = 0;
+        }
         curve.quote_reserve = balance;
         Ok(())
     }
@@ -717,18 +791,46 @@ pub mod bonding_curve {
         require!(hook_count <= seed_count, CurveError::WrongAccount);
         let hooks = &seed_accounts[seed_count - hook_count..];
 
-        let quote_available = token_balance(&accounts.quote_vault)?
+        // The seed is what the curve's own records say it holds for the pool: the quote
+        // raised plus launch fees, and the tokens it hasn't sold. Anything sent to the
+        // vaults on top (a gift) is left out, so nobody can move the seed the target was
+        // checked against at launch by sending a few units, and the vaults can only hold
+        // more than the records, never less.
+        let quote_booked = curve
+            .raised
+            .checked_add(curve.launch_fees)
+            .ok_or(CurveError::NothingToGraduate)?;
+        let quote_held = token_balance(&accounts.quote_vault)?
             .checked_sub(curve.creator_fees)
-            .and_then(|q| q.checked_sub(curve.graduation_reward))
+            .ok_or(CurveError::NothingToGraduate)?;
+        let reward = curve.graduation_reward;
+        let quote_before_reward = quote_booked.min(quote_held);
+        let quote_available = quote_before_reward
+            .checked_sub(reward)
             .ok_or(CurveError::NothingToGraduate)?;
         let allocation_left = curve.allocation_total - curve.allocation_claimed;
+        let tokens_booked = curve
+            .total_supply
+            .checked_sub(curve.sold)
+            .ok_or(CurveError::NothingToGraduate)?;
         let tokens_available = token_balance(&accounts.token_vault)?
+            .min(tokens_booked)
             .checked_sub(allocation_left)
             .ok_or(CurveError::NothingToGraduate)?;
-        let (pool_quote, pool_tokens) = curve
-            .math()
+        let math = curve.math();
+        let (pool_quote, pool_tokens) = math
             .graduation_amounts(quote_available, tokens_available)
             .ok_or(CurveError::NothingToGraduate)?;
+        // The tokens the reward's quote would have been paired with. On an existing mint
+        // they stay in the curve for good rather than going to the leftover recipient, so
+        // the reward is worth at most its quote (decision 66), as on a new mint, where
+        // they are burned with the rest of the leftover.
+        let reward_tokens = if reward > 0 {
+            math.graduation_amounts(quote_before_reward, tokens_available)
+                .map_or(0, |(_, tokens)| tokens.saturating_sub(pool_tokens))
+        } else {
+            0
+        };
 
         let curve_key = curve.key();
         let bump = [curve.bump];
@@ -740,6 +842,16 @@ pub mod bonding_curve {
         let seed_signer: &[&[u8]] = &[b"seed", curve_key.as_ref(), &[seed_bump]];
         let rent_signer: &[&[u8]] = &[b"rent", curve_key.as_ref(), &[rent_bump]];
         let curve_info = accounts.curve.to_account_info();
+
+        // If rent has risen since the quote vault was created, a wrapped-SOL vault sending
+        // out the seed and the reward could fall below its new rent-exempt minimum, and the
+        // transfers would fail. The caller pays any shortfall.
+        top_up_native_rent(
+            &accounts.caller.to_account_info(),
+            &accounts.quote_vault,
+            &accounts.quote_mint,
+            pool_quote.saturating_add(reward),
+        )?;
 
         // Move the seed amounts into the escrows. The target is offered what actually
         // arrived, which is less than what was sent for tokens with a transfer fee.
@@ -804,6 +916,22 @@ pub mod bonding_curve {
                 && accounts.new_market_state.key() != accounts.seed_authority.key()
                 && accounts.new_market_state.key() != accounts.rent_payer.key(),
             CurveError::WrongAccount
+        );
+
+        // Pipeline must be able to record the new market. Its record lives at a fixed
+        // address for the target and market state, and records are permanent, so a
+        // market state address used before (and since closed) could only graduate into a
+        // market the router refuses to register.
+        let new_market_record =
+            pipeline_market_signer_for(&target, &accounts.new_market_state.key());
+        require_keys_eq!(
+            accounts.new_market_record.key(),
+            new_market_record,
+            CurveError::WrongAccount
+        );
+        require!(
+            accounts.new_market_record.data_is_empty(),
+            CurveError::MarketAlreadyRecorded
         );
 
         // Fund the rent payer with the caller's bounded SOL.
@@ -921,6 +1049,7 @@ pub mod bonding_curve {
         let new_sides = NewVaults {
             target: &accounts.target_program,
             market_state: &accounts.new_market_state,
+            market_record: new_market_record,
             info_accounts,
             seed_accounts,
             balances_before: &seed_balances_before,
@@ -948,10 +1077,7 @@ pub mod bonding_curve {
         if curve.price_tolerance_bps < MAX_PRICE_TOLERANCE_BPS {
             let new_market = NewMarket {
                 target: &accounts.target_program,
-                market_signer: pipeline_market_signer_for(
-                    &target,
-                    &accounts.new_market_state.key(),
-                ),
+                market_signer: new_market_record,
                 market_state: accounts.new_market_state.key(),
                 token_mint: curve.token_mint,
                 quote_mint: curve.quote_mint,
@@ -984,7 +1110,6 @@ pub mod bonding_curve {
         // Return whatever the target left in the escrows.
         let token_left = token_balance(&accounts.token_escrow)?;
         let quote_left = token_balance(&accounts.quote_escrow)?;
-        let quote_vault_before_return = token_balance(&accounts.quote_vault)?;
         for (escrow, mint, program, vault, amount) in [
             (
                 &accounts.token_escrow,
@@ -1014,9 +1139,6 @@ pub mod bonding_curve {
                 )?;
             }
         }
-
-        // Measured, because tokens with a transfer fee arrive short.
-        let quote_returned = token_balance(&accounts.quote_vault)? - quote_vault_before_return;
 
         // Pay the caller's reward.
         if curve.graduation_reward > 0 {
@@ -1052,7 +1174,7 @@ pub mod bonding_curve {
             } else {
                 // Owed, not pushed: the recipient claims it with `claim_leftover`, so
                 // nothing the recipient does to its own accounts can block graduation.
-                leftover_owed = leftover;
+                leftover_owed = leftover.saturating_sub(reward_tokens);
             }
         }
 
@@ -1077,9 +1199,9 @@ pub mod bonding_curve {
         let quote_balance_after = token_balance(&accounts.quote_vault)?;
         let new_market_state = accounts.new_market_state.key();
         let curve = &mut ctx.accounts.curve;
-        // Quote the target left behind goes to the fee recipient rather than staying
-        // stranded in a closed curve.
-        curve.creator_fees += quote_returned;
+        // Whatever quote is left (the creator's fees, quote the target left behind and any
+        // gifts) goes to the fee recipient rather than staying stranded in a closed curve.
+        curve.creator_fees = quote_balance_after;
         curve.leftover_owed = leftover_owed;
         curve.token_reserve = token_balance_after;
         curve.quote_reserve = quote_balance_after;
@@ -1095,9 +1217,12 @@ pub mod bonding_curve {
     ///
     /// Refunds open when a complete curve hasn't graduated within
     /// [`GRADUATION_WINDOW_SECONDS`], or when a curve with a deadline hasn't completed by
-    /// it. The first `redeem` fixes the rate for good: the quote vault less the creator's
-    /// unclaimed curve fees (so the raise, launch fees and any donations), over the tokens
-    /// the curve sold. Each `redeem` pays `floor(received × pool / sold)` for the tokens
+    /// it. The first `redeem` fixes the rate for good: the refund pool over the tokens the
+    /// curve sold. After the graduation window, the pool is the quote vault less the
+    /// creator's unclaimed curve fees (so the raise, launch fees and any donations). After
+    /// a deadline, the pool is the quote raised only, so the rate is the average price
+    /// paid and never above what a last-second buyer pays; launch fees and donations go
+    /// to the fee recipient. Each `redeem` pays `floor(received × pool / sold)` for the tokens
     /// that actually arrive, so redemptions in any order and size never pay out more than
     /// the pool. Redeemed tokens stay in the curve for good, like its unsold tokens and
     /// the forfeited allocation. Remaining accounts are transfer-hook accounts, used for
@@ -1107,13 +1232,16 @@ pub mod bonding_curve {
         let accounts = &ctx.accounts;
         let curve = &accounts.curve;
         require!(curve.refunds_open(now), CurveError::RefundsNotOpen);
+        let mut to_fee_recipient = 0;
         let (refund_quote, refund_tokens) = if curve.status == Status::Refunding {
             (curve.refund_quote, curve.refund_tokens)
         } else {
             // The creator's curve fees are always covered by the vault, so this never
             // saturates; they stay claimable by the fee recipient.
-            let pool = token_balance(&accounts.quote_vault)?.saturating_sub(curve.creator_fees);
-            (pool, curve.sold)
+            let quote_vault_balance = token_balance(&accounts.quote_vault)?;
+            let held = quote_vault_balance.saturating_sub(curve.creator_fees);
+            to_fee_recipient = curve.deadline_extra(quote_vault_balance, now);
+            (held - to_fee_recipient, curve.sold)
         };
 
         // Measured, because tokens with a transfer fee arrive short.
@@ -1155,6 +1283,7 @@ pub mod bonding_curve {
         let quote_balance_after = token_balance(&accounts.quote_vault)?;
         let curve = &mut ctx.accounts.curve;
         curve.status = Status::Refunding;
+        curve.creator_fees += to_fee_recipient;
         curve.refund_quote = refund_quote;
         curve.refund_tokens = refund_tokens;
         curve.redeemed = redeemed;
@@ -1219,7 +1348,8 @@ pub struct InitParams {
     /// this long from graduation.
     pub vest_seconds: i64,
     /// Optional anti-sniper fee: starts at `launch_fee_bps` and falls to 0 over
-    /// `launch_fee_slots`. Proceeds go into the graduated pool.
+    /// `launch_fee_slots`. Proceeds go into the graduated pool, or the refunds if the
+    /// graduation window closes; if the curve refunds at its deadline, to the fee recipient.
     pub launch_fee_bps: u16,
     pub launch_fee_slots: u64,
     /// Slots after opening before the first trade.
@@ -1301,6 +1431,8 @@ pub enum Status {
     /// `redeem`. Set by the first `redeem`; until then the curve keeps its earlier status
     /// but refunds are already open.
     Refunding,
+    /// An existing-mint launch cancelled before it opened (`cancel_launch`).
+    Cancelled,
 }
 
 /// Version 1.2's layout, under its own discriminator (see [`CURVE_DISCRIMINATOR`]). A
@@ -1433,8 +1565,21 @@ impl Curve {
             Status::Refunding => true,
             Status::Complete => now >= self.graduation_closes_at(),
             Status::Trading => self.past_deadline(now),
-            Status::AwaitingFunds | Status::Graduated => false,
+            Status::AwaitingFunds | Status::Graduated | Status::Cancelled => false,
         }
+    }
+
+    /// For a curve still trading past its deadline, what its quote vault holds beyond the
+    /// creator's fees and the quote raised (launch fees and donations): the fee
+    /// recipient's, not the refund pool's. Trading was open until the last second, so a
+    /// pool above the average price paid would pay a buy just before the deadline more
+    /// than it cost, out of earlier holders' refunds. 0 otherwise.
+    fn deadline_extra(&self, quote_vault_balance: u64, now: i64) -> u64 {
+        if self.status != Status::Trading || !self.past_deadline(now) {
+            return 0;
+        }
+        let held = quote_vault_balance.saturating_sub(self.creator_fees);
+        held - held.min(self.raised)
     }
 
     /// The single pricing function behind both `pipeline_quote` and `pipeline_swap`.
@@ -1678,6 +1823,8 @@ struct CheckedVaults {
 struct NewVaults<'a, 'info> {
     target: &'a AccountInfo<'info>,
     market_state: &'a AccountInfo<'info>,
+    /// The router's record for the new market, which owns its fee accounts.
+    market_record: Pubkey,
     /// Further accounts the target's `pipeline_market_info` reads, after the market state.
     info_accounts: &'a [AccountInfo<'info>],
     /// The target's own seed accounts, which must include its vaults.
@@ -1698,7 +1845,8 @@ impl<'info> NewVaults<'_, 'info> {
     /// reach the vault.
     ///
     /// The market info must pass the router's own checks (2 to `MAX_MARKET_MINTS` distinct
-    /// mints, a vault for each, a fee mint among them), so the market can be registered.
+    /// mints, a vault for each, a fee mint among them, no vault that is one of the market's
+    /// own fee accounts), so the market can be registered.
     /// Each vault must be:
     /// - one of the target's seed accounts (the only accounts it could have filled);
     /// - an initialised token account of that mint (decoded as the token program does);
@@ -1807,6 +1955,33 @@ impl<'info> NewVaults<'_, 'info> {
             };
             delivered[i] = required.saturating_sub(fees);
         }
+        // The router refuses a vault that is the market's own fee account for its mint.
+        // The token and quote vaults are held by the market state, so they never are; any
+        // other mint the market lists is checked here.
+        let pipeline = Pubkey::new_from_array(psi::PIPELINE_PROGRAM_ID);
+        let fee_authority = Pubkey::find_program_address(
+            &[pipeline_seeds::FEE_AUTHORITY, self.market_record.as_ref()],
+            &pipeline,
+        )
+        .0;
+        for (i, (mint, vault)) in info.mints.iter().zip(&info.vaults).enumerate() {
+            if found.iter().any(|side| side.index as usize == i) {
+                continue;
+            }
+            let mint = Pubkey::new_from_array(*mint);
+            let vault = Pubkey::new_from_array(*vault);
+            for token_program in [anchor_spl::token::ID, spl_token_2022::ID] {
+                require_keys_neq!(
+                    vault,
+                    associated_token::get_associated_token_address_with_program_id(
+                        &fee_authority,
+                        &mint,
+                        &token_program,
+                    ),
+                    CurveError::VaultIsFeeAccount
+                );
+            }
+        }
         Ok(CheckedVaults {
             sides: found,
             delivered,
@@ -1903,7 +2078,13 @@ fn create_new_mint<'info>(
     ])?;
     // TLV header, update authority, mint, three strings and an empty additional list.
     let metadata_space = 4 + 32 + 32 + 4 + name.len() + 4 + symbol.len() + 4 + uri.len() + 4;
-    let lamports = Rent::get()?.minimum_balance(base_space + metadata_space);
+    let mut space = base_space + metadata_space;
+    // Token-2022 pads a mint whose length would equal a multisig's by the size of an
+    // extension type (2 bytes), so the two can't be confused.
+    if space == MULTISIG_LEN {
+        space += 2;
+    }
+    let lamports = Rent::get()?.minimum_balance(space);
     invoke_signed(
         &system_instruction::create_account(
             accounts.payer.key,
@@ -2028,9 +2209,10 @@ fn check_target_accepts_seed<'info>(
     Ok(())
 }
 
-/// What arrives when `amount` of `mint` is transferred in `epoch`: `amount` less the
-/// mint's Token-2022 transfer fee, if it has one.
-fn amount_after_transfer_fee(mint: &AccountInfo, amount: u64, epoch: u64) -> Result<u64> {
+/// The least that arrives when `amount` of `mint` is transferred now or later: `amount`
+/// less the higher of the mint's two Token-2022 transfer fees (the one in force and one
+/// scheduled for a later epoch), if it has a transfer fee.
+fn least_amount_after_transfer_fee(mint: &AccountInfo, amount: u64) -> Result<u64> {
     if *mint.owner != spl_token_2022::ID {
         return Ok(amount);
     }
@@ -2039,10 +2221,50 @@ fn amount_after_transfer_fee(mint: &AccountInfo, amount: u64, epoch: u64) -> Res
     let Ok(config) = state.get_extension::<TransferFeeConfig>() else {
         return Ok(amount);
     };
-    let fee = config
-        .calculate_epoch_fee(epoch, amount)
-        .ok_or(CurveError::BadInitData)?;
+    let fee = [config.older_transfer_fee, config.newer_transfer_fee]
+        .iter()
+        .map(|fee| fee.calculate_fee(amount).ok_or(CurveError::BadInitData))
+        .try_fold(0u64, |highest, fee| fee.map(|fee| highest.max(fee)))?;
     Ok(amount - fee)
+}
+
+/// The transfer-hook program of a Token-2022 `mint`, if it has one.
+fn transfer_hook_program(mint: &AccountInfo) -> Result<Option<Pubkey>> {
+    if *mint.owner != spl_token_2022::ID {
+        return Ok(None);
+    }
+    let data = mint.try_borrow_data()?;
+    let state = StateWithExtensions::<spl_token_2022::state::Mint>::unpack(&data)?;
+    Ok(state
+        .get_extension::<TransferHook>()
+        .ok()
+        .and_then(|hook| Option::<Pubkey>::from(hook.program_id)))
+}
+
+/// If `mint` is a native (wrapped SOL) mint, sends `vault` from `payer` whatever lamports
+/// it would lack to stay rent-exempt once `leaving` units leave it. A wrapped-SOL account's
+/// rent reserve is fixed when it is created, so if rent has risen since, draining it below
+/// the new minimum fails.
+fn top_up_native_rent<'info>(
+    payer: &AccountInfo<'info>,
+    vault: &AccountInfo<'info>,
+    mint: &AccountInfo<'info>,
+    leaving: u64,
+) -> Result<()> {
+    if mint.key() != anchor_spl::token::spl_token::native_mint::ID
+        && mint.key() != spl_token_2022::native_mint::ID
+    {
+        return Ok(());
+    }
+    let minimum = Rent::get()?.minimum_balance(vault.data_len());
+    let shortfall = minimum.saturating_sub(vault.lamports().saturating_sub(leaving));
+    if shortfall > 0 {
+        invoke(
+            &system_instruction::transfer(payer.key, vault.key, shortfall),
+            &[payer.clone(), vault.clone()],
+        )?;
+    }
+    Ok(())
 }
 
 fn token_balance(account: &AccountInfo) -> Result<u64> {
@@ -2346,6 +2568,29 @@ pub struct FundCurve<'info> {
 }
 
 #[derive(Accounts)]
+pub struct CancelLaunch<'info> {
+    pub leftover_recipient: Signer<'info>,
+    #[account(
+        mut,
+        has_one = leftover_recipient,
+        has_one = token_mint,
+        has_one = token_vault,
+        has_one = token_program,
+    )]
+    pub curve: Account<'info, Curve>,
+    /// CHECK: matched against the curve.
+    pub token_mint: UncheckedAccount<'info>,
+    /// CHECK: matched against the curve.
+    #[account(mut)]
+    pub token_vault: UncheckedAccount<'info>,
+    /// CHECK: any token account of the token mint but the vault itself (a transfer to
+    /// itself would move nothing); the token program checks it.
+    #[account(mut, constraint = destination.key() != token_vault.key() @ CurveError::WrongAccount)]
+    pub destination: UncheckedAccount<'info>,
+    pub token_program: Interface<'info, TokenInterface>,
+}
+
+#[derive(Accounts)]
 pub struct ClaimCreatorFees<'info> {
     pub fee_recipient: Signer<'info>,
     #[account(
@@ -2510,6 +2755,9 @@ pub struct Graduate<'info> {
     pub new_market_state: UncheckedAccount<'info>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
+    /// CHECK: the router's record for the new market, `["market", target,
+    /// new_market_state]`; checked in the handler to be unused.
+    pub new_market_record: UncheckedAccount<'info>,
 }
 
 #[error_code]
@@ -2564,6 +2812,14 @@ pub enum CurveError {
     RedemptionsExceedSold,
     #[msg("An existing mint must have no mint or freeze authority, no extension that can create, seize or freeze units or change its transfer fee, and exactly its declared supply in the curve")]
     UnsafeExistingMint,
+    #[msg("Pipeline already has a record for the new market's address, so it couldn't register the new market")]
+    MarketAlreadyRecorded,
+    #[msg("The target program is the transfer hook of the token or the quote mint, so it could never receive the seed")]
+    TargetIsTransferHook,
+    #[msg("A vault the new market declares is one of the market's Pipeline fee accounts")]
+    VaultIsFeeAccount,
+    #[msg("The graduated pool would be too small for the price check to pass on rounding alone: raise the threshold or supply, widen the tolerance or turn the check off")]
+    PoolTooSmallForPriceCheck,
 }
 
 #[cfg(test)]
