@@ -27,6 +27,7 @@ A bonding curve for [Pipeline](https://github.com/MetalLegBob/pipeline), the per
 |---|---|
 | `programs/bonding-curve` | The curve program (Anchor 1.2.2, sBPF v3) |
 | `crates/pipeline-curve-math` | Its pricing maths: the split solver, buys and sells, graduation amounts, the price check and refund payouts. Shared by the program and off-chain clients, with property tests |
+| `ERRORS.md` | Every error code the curve returns, with its cause and the instructions that raise it |
 
 Rust and TypeScript client helpers (launch and graduation builders, account decoders) will be published separately. Until then, the layouts below are everything a client needs, and Pipeline's SDK quotes and trades a curve like any other market.
 
