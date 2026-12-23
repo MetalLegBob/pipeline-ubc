@@ -7,7 +7,7 @@ A bonding curve for [Pipeline](https://github.com/MetalLegBob/pipeline), the per
 - **Any graduation target.** Every registered Pipeline strategy that implements `pipeline_seed_liquidity` and `pipeline_check_seed` can receive a graduation. The launch asks the target whether it would accept the least seed graduation can offer, so a launch into a target that refuses it fails at once.
 - **Refunds instead of stuck funds.** If a completed curve isn't graduated within 3 days, or a curve with a deadline hasn't completed by it, holders return their tokens and everyone who redeems gets the same rate, about the average price paid.
 - **Your split.** Choose the share sold on the curve and the share seeded into the pool; the rest is the creator allocation, locked until graduation and vesting to a wallet you name. Launches whose numbers can't work are refused.
-- **Every trade is a normal Pipeline swap**, so desks, charts, bots and the hosted Pipeline API see a launch from its first trade, with no curve-specific code.
+- **Every trade is a normal Pipeline swap**, so desks, charts, bots and the hosted Pipeline API see a launch from its first trade, with no curve-specific code. The API also shows each launch's target, progress and refunds ([`graduation`](https://github.com/MetalLegBob/pipeline/blob/main/docs/API.md#graduation)).
 
 **Status: version 1.4, live on devnet.** Not on mainnet yet.
 
@@ -113,7 +113,7 @@ Each of these ends, at worst, in the curve refunding after its graduation window
 
 The curve is an ordinary Pipeline market with two mints: the token (index 0) and the quote (index 1). Exact-in and exact-out, buys and sells, through the router only (the curve checks the router's market signer).
 
-- **Price:** `(V + raised) × (virtual_tokens − sold)` stays constant. The curve fee comes on top: from the input on buys, from the output on sells. Pipeline's 0.25% applies as on every swap.
+- **Price:** `(V + raised) × (virtual_tokens − sold)` stays constant. The curve fee comes on top: from the input on buys, from the output on sells. Pipeline's 0.25% applies as on every swap: in SOL on both buys and sells of a curve quoted in SOL, and from the input on a curve quoted in any other mint.
 - **The last buy** is filled only up to the threshold, and the rest is refunded. The curve then completes, and trading stops until it graduates.
 - **A deadline** closes trading at the deadline second if the curve hasn't completed; quotes and swaps then fail with `TradingClosed`.
 - **Sells** are limited to what the curve has sold.
