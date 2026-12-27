@@ -9,7 +9,7 @@ A bonding curve for [Pipeline](https://github.com/MetalLegBob/pipeline), the per
 - **Your split.** Choose the share sold on the curve and the share seeded into the pool; the rest is the creator allocation, locked until graduation and vesting to a wallet you name. Launches whose numbers can't work are refused.
 - **Every trade is a normal Pipeline swap**, so desks, charts, bots and the hosted Pipeline API see a launch from its first trade, with no curve-specific code. The API also shows each launch's target, progress and refunds ([`graduation`](https://github.com/MetalLegBob/pipeline/blob/main/docs/API.md#graduation)).
 
-**Status: version 1.4, live on devnet.** Not on mainnet yet.
+**Status: version 1.5, live on devnet since 2026-12-27.** Not on mainnet yet. Version 1.5 has a new account layout, so curves launched on earlier versions no longer load; pools they had already graduated into are not affected.
 
 > **Strategy developers: graduation targets must now implement `pipeline_check_seed`.** Since version 1.3, every launch calls its target's read-only `pipeline_check_seed`, and a launch into a target without it fails. See [Make your AMM a graduation target](#make-your-amm-a-graduation-target).
 >
@@ -35,7 +35,7 @@ Rust and TypeScript client helpers (launch and graduation builders, account deco
 
 A launch is one call to the router's `create_market` with the curve as the strategy and the curve's `InitParams` (Borsh) as setup data. Then call the router's `init_fee_account` for both mints, in a second transaction: a new-token launch nearly fills a transaction by itself (about 1,160 to 1,210 of 1,232 bytes, depending on the metadata, with a compute-limit instruction). Each extra account for the target's check adds 33 bytes, and long target seed data adds its length, so some launches don't fit a legacy transaction. Send those as a v0 transaction through an address lookup table, such as the market's own table that the router records.
 
-**The launch checks its target.** The curve refuses a target that isn't a deployed program registered with Pipeline (`WrongAccount` / `TargetNotRegistered`), and a target that is the token's or the quote's transfer-hook program (`TargetIsTransferHook`): seeding runs curve, target, token program, hook, and the runtime refuses the hook re-entering the target, so such a target could never take the seed. Then it calls the target's read-only `pipeline_check_seed` with the launch's `target_seed_data` and the least seed graduation can offer: the quote and tokens graduation would seed if the curve completed at exactly its threshold, each less its transfer fee on the way into the escrows, at the higher of the fee in force and any fee scheduled to take effect later. If the target refuses, or doesn't implement the instruction, the launch fails with the target's error. That shows the target accepts one seed; it doesn't promise that graduation will succeed (see [What the launch check shows](#what-the-launch-check-shows)).
+**The launch checks its target.** The curve refuses a target that isn't a deployed program registered with Pipeline (`WrongAccount` / `TargetNotRegistered`), and a target that is the token's or the quote's transfer-hook program (`TargetIsTransferHook`): seeding runs curve, target, token program, hook, and the runtime refuses the hook re-entering the target, so such a target could never take the seed. Then it calls the target's read-only `pipeline_check_seed` with the launch's `target_seed_data` and the least seed graduation can offer: the quote and tokens graduation would seed if the curve completed at exactly its threshold, each less its transfer fee on the way into the escrows, at the higher of the fee in force and any fee scheduled to take effect later (a fee that has already been replaced doesn't count). If the target refuses, or doesn't implement the instruction, the launch fails with the target's error. That shows the target accepts one seed; it doesn't promise that graduation will succeed (see [What the launch check shows](#what-the-launch-check-shows)).
 
 Two kinds of launch:
 
@@ -50,7 +50,7 @@ Two kinds of launch:
 
 So units the curve never sold can't be sold back to it or redeemed against its buyers' quote.
 
-**Cancelling a launch that hasn't opened.** `cancel_launch`, signed by `leftover_recipient`, moves everything in the token vault, whoever deposited it, to a token account of the mint the recipient names, and sets the curve to `Cancelled` for good: it can't be funded, traded, graduated or refunded, and tokens sent to it later stay there. Nobody can have bought from a curve that hasn't opened. Anyone can deposit, though, and the leftover recipient takes the whole vault, so fund only a launch whose leftover recipient you trust with your deposit until the curve opens (it is part of the init data the curve's address commits to, so check it before funding). This is the way out for a launch that can never open: a transfer-fee token funded in parts, a mint that can't pass the opening checks, or a mint launched with a supply of 0. Version 1.2 and 1.3 curves still waiting for funds can be cancelled too.
+**Cancelling a launch that hasn't opened, or that nobody bought.** `cancel_launch`, signed by `leftover_recipient`, moves everything in the token vault, whoever deposited it, to a token account of the mint the recipient names, and sets the curve to `Cancelled` for good: it can't be funded, traded, graduated or refunded, and tokens sent to it later stay there. The fee recipient can still claim curve fees already earned and any quote sent to the vault. Nobody can have bought from a curve that hasn't opened. Anyone can deposit, though, and the leftover recipient takes the whole vault, so fund only a launch whose leftover recipient you trust with your deposit until the curve opens (it is part of the init data the curve's address commits to, so check it before funding). This is the way out for a launch that can never open: a transfer-fee token funded in parts, a mint that can't pass the opening checks, or a mint launched with a supply of 0. Since version 1.5 the same action also takes the tokens back from a curve that opened but has nothing sold at its deadline. A single unit still held by a buyer stops that, because the curve then refunds instead.
 
 **A mint close authority before opening.** A mint launched with a supply of 0, or burned to 0 before funding, can be closed and recreated at the same address with other decimals or a higher transfer fee. `fund_curve` checks the recreated mint again, so the curve opens only on a mint it accepts, but the launch check spoke for the old mint and can be stale. Only the mint's close authority can do this, and only before anyone trades.
 
@@ -69,7 +69,7 @@ So units the curve never sold can't be sold back to it or redeemed against its b
 | `fee_recipient` | Pubkey | the creator | Receives the curve fee |
 | `allocation_owner` | Pubkey | the creator | Owns the creator allocation: whatever the sold and pool shares don't take. Nothing is claimable before graduation, and the allocation is forfeited if the curve refunds |
 | `vest_seconds` | i64 | 0 | 0 unlocks the whole allocation at graduation; otherwise it unlocks linearly over this long from graduation |
-| `launch_fee_bps` | u16 | 0 | Optional anti-sniper fee, at most 9,000, falling linearly to 0 from when trading opens. Proceeds go into the graduated pool (raising its opening price), not to the creator. If the curve refunds after its deadline, they go to the fee recipient instead; if it refunds after the graduation window, they are part of the refund pool |
+| `launch_fee_bps` | u16 | 0 | Optional anti-sniper fee, at most 9,000, falling linearly to 0 from when trading opens. Proceeds go into the graduated pool (raising its opening price), not to the creator. If the curve misses its deadline, they stay in the curve for good and nobody gets them; if it refunds after the graduation window, they are part of the refund pool |
 | `launch_fee_slots` | u64 | 0 | Slots the launch fee takes to reach 0 |
 | `trading_delay_slots` | u64 | 0 | Delays the first trade |
 | `deadline_seconds` | i64 | 0 (none) | If the curve hasn't completed this long after it opened, trading stops and it refunds |
@@ -93,7 +93,7 @@ Both roundings favour the curve, so the final price is never below `T / P` and t
 
 A launch is refused with `BadSplit` when the shares add up to more than 100%, when the pool would get as many tokens as are sold or more (a constant-product curve can't hand off continuously to such a pool), when the pool share or threshold rounds to nothing, when the virtual reserves don't fit in 64 bits, when the virtual quote would be below 1,000 units (such thin shapes hand the completing buyer an outsized share of the raise), or when a completed curve couldn't graduate. Example: selling 45%, seeding 30% and allocating 25% to the team works; selling 30% and seeding 40% doesn't.
 
-With the price check on (`price_tolerance_bps` below 10,000), a launch is also refused with `PoolTooSmallForPriceCheck` when either side of the least pool (what graduation would seed if the curve completed at exactly its threshold, less the reward) is below `20,000,000 / price_tolerance_bps` raw units, rounded up: 200,000 at the default 1%. The check probes the new pool with 0.1% of each side, and on a smaller pool the rounding of those probes alone can fail every graduation, so the launch could only refund. Widen the tolerance or turn the check off to launch a smaller pool.
+With the price check on (`price_tolerance_bps` below 10,000), a launch is also refused with `PoolTooSmallForPriceCheck` when either side of the least pool (what graduation would seed if the curve completed at exactly its threshold, less the reward and two transfer fees) is below `20,000,000 / price_tolerance_bps` raw units, rounded up, and never below 20,000: 200,000 at the default 1%. The check probes the new pool with 0.1% of each side, and on a smaller pool the rounding of those probes alone can fail every graduation, so the launch could only refund. Widen the tolerance or turn the check off to launch a smaller pool.
 
 ### What the launch check shows
 
@@ -125,13 +125,13 @@ The curve is an ordinary Pipeline market with two mints: the token (index 0) and
 
 1. checks the target is a registered Pipeline strategy, and that Pipeline has no record yet for the new market (the `new_market_record` account, below; `MarketAlreadyRecorded`): records are permanent, so a market state address that was used and closed could only graduate into a market Pipeline can't record;
 2. works out the pool's amounts from the curve's own records, not its vault balances, so gifts to the vaults don't change them: the quote is the amount raised plus any launch fees, less the reward (`min(raised + launch fees, quote vault − creator fees) − reward`), and the tokens are as many as that quote buys at the final price, out of the tokens the curve hasn't sold, less the unclaimed allocation (`min(token vault, total_supply − sold) − unclaimed allocation`);
-3. moves those amounts into two escrows owned by `["seed", curve]`. For a wrapped-SOL quote it first tops the quote vault up to the current rent-exempt minimum from the caller's SOL, in case rent has risen since the vault was created;
+3. moves those amounts into two escrows owned by `["seed", curve]`. For a wrapped-SOL quote it first makes up, from the caller's SOL, whatever a rent rise has left the quote vault short of what the curve owes, whoever synced it;
 4. lends the target up to `max_rent_lamports` of the caller's SOL through `["rent", curve]`;
 5. calls the target's `pipeline_seed_liquidity`, offering those amounts;
 6. checks the target created the market state (which can't be one of the curve's own signing addresses), took the whole of what was seeded into each escrow (`TargetFailed`), and left the rent payer a plain system account;
 7. **binds the new market to the target's own description of it:** it calls the target's `pipeline_market_info` on the new market, followed by any market-info accounts, decoded as the router does (a plain one or one that also declares a fee mint). It must pass the router's own checks: 2 to 4 distinct mints, a vault for each, and any declared fee mint among them (`BadMarketInfo`). No vault of a mint other than the token and the quote may be the new market's own Pipeline fee account for its mint, under either token program (`VaultIsFeeAccount`), as the router refuses that too. It finds the token and the quote among the mints, in any order and alongside any mints the target adds. Each vault the target declares for them must be one of the target's accounts, an initialised token account of that mint, and **held by the new market state**: its owner is the market state, with no delegate and no close authority (`VaultOwnedByWallet`). It must have received the seed (`SeedNotDelivered`); transfer fees withheld in the vault during seeding count towards it, up to the mint's uncapped rate. The price check must read those same vaults, and no other token account of the two mints may appear in its quote accounts (`WrongQuoteVault`). So the market passes the router's registration checks as the target answered them during `graduate`; a target that answers differently afterwards (after an upgrade, or by checking its call depth) can still leave it unregistrable, and that is a hostile target, which the creator chose;
 8. **checks the new pool's price** (below);
-9. returns anything left in the escrows, pays the reward, burns leftover tokens (new tokens) or records them as owed (existing tokens), and returns the unspent rent SOL. On an existing token, the pool tokens the reward's quote would have been paired with aren't owed: they stay in the curve for good, so the reward is worth at most its quote, as on a new token, where they are burned;
+9. pays the reward, burns leftover tokens (new tokens) or records them as owed (existing tokens), and returns the unspent rent SOL. On an existing token, the pool tokens the reward's quote would have been paired with aren't owed: they stay in the curve for good, so the reward is worth at most its quote, as on a new token, where they are burned;
 10. credits every quote unit left in the vault to the fee recipient: the creator's fees, quote the target left behind, and any gifts.
 
 Then record the new market with the router's `register_existing_market` (with the same market-info accounts, if any), and `init_fee_account` for each of its mints. Anyone can do this later, but do it in the same transaction, so the market is complete and tradable from its first block. For the example pool all four instructions fit in one legacy transaction (about 1,196 of 1,232 bytes). `register_existing_market` creates the record that `graduate` requires to be empty, so it must come after `graduate`. Targets with more accounts, more mints or hooked tokens need a v0 transaction with an address lookup table.
@@ -159,12 +159,12 @@ The quote accounts for each probe are the fixed trade accounts (the new market's
 Refunds open when a complete curve hasn't graduated 3 days after completion, or when a curve with a deadline hasn't completed by it. Then any holder calls `redeem(amount)` directly on the curve program (no Pipeline fee; it isn't a trade).
 
 - **The first `redeem` fixes the rate for good:** a refund pool shared between the tokens the curve sold. The curve's status becomes `Refunding`. What the pool is depends on how refunds opened:
-  - **after a deadline** (the curve never completed): the quote raised only, so the rate is the average price paid and a buy just before the deadline can't redeem for more than it cost. The rest of the vault (launch fees and anything donated) goes to the fee recipient, who can also claim it with `claim_creator_fees` once the deadline has passed, before anyone redeems;
+  - **after a deadline** (the curve never completed): the quote raised only, so the rate is the average price paid and a buy just before the deadline can't redeem for more than it cost. Launch fees stay in the curve for good: if the creator got them, making a launch fail could pay more than graduating it, and if holders got them, a last-second buyer could profit from them. Donations made before the first `redeem` go to the fee recipient, who can claim them with `claim_creator_fees` once the deadline has passed; later ones stay in the curve;
   - **after the graduation window** (the curve completed but didn't graduate): the quote vault less the creator's unclaimed curve fees, so the raise, launch fees and anything donated.
 - **Each `redeem`** moves `amount` tokens into the curve, measures what arrived (`r`, less for a token with a transfer fee) and pays `floor(r × pool ÷ sold)` of the quote token. Everyone who redeems gets the same rate, whenever they redeem, and redemptions in any order and size never pay out more than the pool. A redemption worth nothing fails (`NothingToRedeem`), and the tokens redeemed never exceed the tokens sold (`RedemptionsExceedSold`).
 - **Selling back before the deadline can beat the refund.** Until the second before its deadline, a curve that hasn't completed still trades both ways, and its bid can be well above the refund rate. Holders who sell back first can do better than those who wait to redeem; the rate is equal only among those who redeem.
-- **What stays behind:** redeemed tokens, unsold tokens, the pool's share and the forfeited creator allocation stay in the curve's vault for good; nothing can move them. No graduation reward is paid. The fee recipient can still claim the curve fees it earned (and, after a deadline, the launch fees and donations).
-- **Wrapped-SOL vaults and rent.** A wrapped-SOL account's rent reserve is fixed when it is created. If the cluster's rent rises, draining a curve's quote vault below the new minimum fails. `graduate` tops the vault up itself; before the last `redeem`, or a `claim_creator_fees` that empties the vault, send the vault the shortfall with a plain system transfer.
+- **What stays behind:** redeemed tokens, unsold tokens, the pool's share and the forfeited creator allocation stay in the curve's vault for good; nothing can move them. No graduation reward is paid. The fee recipient can still claim the curve fees it earned (and, after a deadline, donations made before the first `redeem`).
+- **Wrapped-SOL vaults and rent.** A wrapped-SOL account's rent reserve is fixed when it is created. If the cluster's rent rises, draining a curve's quote vault below the new minimum fails, and anyone can call `SyncNative` on the vault, which moves the difference out of its token balance and into its reserve. `graduate` puts that right itself. Before the first and the last `redeem`, and before a `claim_creator_fees` that empties the vault, make up what the vault is short of the curve's records with a system transfer and a `SyncNative`, each only if needed. Until the first `redeem` the curve owes `raised + launch_fees + creator_fees`. The first `redeem` matters because it fixes the refund rate from the vault's balance.
 
 **Accounts:** holder (signer), curve, token mint, quote mint, token vault, quote vault, the holder's token account, the destination quote account (neither may be the curve's vaults), the token program and the quote token program, then any transfer-hook accounts (used for both transfers).
 
@@ -175,17 +175,17 @@ Fee-free, called directly on the curve program.
 | Action | Signer | Does |
 |---|---|---|
 | `fund_curve(amount)` | Anyone | Existing tokens: deposits tokens, and opens the curve once it holds the whole supply |
-| `cancel_launch` | `leftover_recipient` | Existing tokens, before the curve opens: moves every deposit to a token account of the mint and sets the curve to `Cancelled` for good (see [Launching](#launching)) |
+| `cancel_launch` | `leftover_recipient` | Existing tokens, before the curve opens or at a deadline with nothing sold: moves every deposit to a token account of the mint and sets the curve to `Cancelled` for good (see [Launching](#launching)) |
 | `graduate(...)` | Anyone | See above |
 | `redeem(amount)` | Any holder | See above |
-| `claim_creator_fees` | `fee_recipient` | Withdraws the curve fees collected so far; after graduation, every other quote left in the vault too; after a deadline, the launch fees and donations too |
+| `claim_creator_fees` | `fee_recipient` | Withdraws the curve fees collected so far; after graduation, every other quote left in the vault too; after a missed deadline or a cancel, donations made before the first `redeem` too, but never launch fees |
 | `set_fee_recipient(new)` | `fee_recipient` | Changes the recipient |
 | `claim_allocation` | `allocation_owner` | Withdraws the unlocked part of the creator allocation (nothing before graduation) |
 | `claim_leftover` | `leftover_recipient` | Existing tokens: withdraws the tokens left over at graduation |
 
 A claim's destination can't be the curve's own vault (`WrongAccount`). For a hooked token or quote mint, the claims, `cancel_launch` and `redeem` take its hook accounts after their own.
 
-**`cancel_launch` accounts:** leftover recipient (signer), curve, token mint, token vault, destination (a token account of the mint other than the vault), token program, then any transfer-hook accounts. It fails with `WrongStatus` unless the curve is still waiting for funds.
+**`cancel_launch` accounts:** leftover recipient (signer), curve, token mint, token vault, destination (a token account of the mint other than the vault), token program, then any transfer-hook accounts. It fails with `WrongStatus` unless the curve is still waiting for funds, or is past its deadline with nothing sold.
 
 ## Make your AMM a graduation target
 
@@ -220,9 +220,13 @@ Pipeline's example constant-product strategy is the reference implementation (ab
 
 Set the compute limit explicitly: graduation can exceed the default of 200,000 per instruction, and the target's own seeding comes on top (an outside three-mint target used about 215,000). 400,000 is a safe limit. During graduation the call depth is curve → target → token program → transfer hook, which fits but leaves no room if the target calls further programs with hooked tokens. A target can't be the hook program of either mint (the hook would re-enter the target), so the launch refuses that.
 
-Transaction size: a new-token launch takes about 1,160–1,210 of the 1,232 bytes of a legacy transaction. Extra check accounts (33 bytes each), or large target seed data (around 100 bytes or more) with long token metadata, push it over; then use a v0 transaction with an address lookup table. A graduation with a legacy transaction stops fitting past about 7 transfer-hook extra accounts with one hooked mint, or 3 each with both hooked; with a lookup table it works up to 15 per hooked mint.
+Transaction size: a new-token launch takes about 1,160–1,210 of the 1,232 bytes of a legacy transaction. Extra check accounts (33 bytes each), or large target seed data (around 100 bytes or more) with long token metadata, push it over; then use a v0 transaction with an address lookup table. A graduation with a legacy transaction stops fitting past about 7 transfer-hook extra accounts with one hooked mint, or 3 each with both hooked; with a lookup table it works up to 15 per hooked mint with Token-2022 11.0, and up to Solana's limit of 64 accounts with 11.1, which mainnet runs.
 
 A transaction also records at most 64 instructions, calls included (its instruction trace). Graduating a hooked token against a hooked quote into the example pool, with the price check, uses 37 entries when the hooks make no calls of their own, and runs a hook 4 times; each run adds one entry per call the hook makes. So a hook that makes 7 or more calls per transfer can't graduate, and the curve refunds. The launch check can't see this. Keepers raise the ceiling to 11 calls per hook by creating the escrows and the target's vault accounts beforehand, and lower it by putting registration and fee accounts in the same transaction; split them when the hook is heavy.
+
+## Curve account
+
+A curve account is 982 bytes. It starts with the 8-byte discriminator `sha256("account:CurveV1_5")[..8]`, then `version` (a `u8`, now 1) and `status` (offset 9). Every other field keeps version 1.4's order, one byte later. Refuse a version you don't know: later layouts raise it. The fields are in `Curve` in `programs/bonding-curve/src/lib.rs`.
 
 ## Known behaviour
 
@@ -238,6 +242,7 @@ A transaction also records at most 64 instructions, calls included (its instruct
 - **Anyone who can make graduation fail for 3 days can force a refund**, for example by occupying the target's market for the pair at a bad price, on a target that reuses existing markets. Buyers get their money back, so this is griefing, not theft. Targets that create a fresh market for each curve avoid it.
 - **A graduation target can keep the caller's rent SOL** (up to `max_rent_lamports`). Keepers should simulate first and keep it small.
 - **A quote token's issuer powers reach every curve quoted in it.** A permanent delegate, freeze or pause authority on the quote token can drain or halt those curves. Choose quote tokens accordingly; Pipeline's SDK and API show these powers as flags.
+- **Gifts to graduation's escrows stay there.** Nothing can move them.
 - **Rounding dust** from the split is at most 2 units; it joins the pool's tokens.
 
 ## Reviews
@@ -250,6 +255,8 @@ Version 1.3 takes the fixes from the HackHack audit of version 1.2 and from an i
 
 Version 1.4 takes the fixes from a Stronghold of Security audit of curve 1.3 together with the router: graduation seeds from the curve's records, so a gift to its vaults can't push the seed off what the launch check checked, and leftover quote goes to the fee recipient; a deadline refund pays back the quote raised only, so a buy just before the deadline can't profit from launch fees; on an existing token the reward's token side stays in the curve, so the reward is worth at most its 1% cap; the leftover recipient can cancel an existing-token launch that hasn't opened (`cancel_launch`); `graduate` refuses a market Pipeline already has a record for, or whose extra vaults are its own fee accounts; the launch refuses a target that is a mint's transfer-hook program, checks the target at the higher of the current and scheduled transfer fee, and refuses a pool too small for the price check; `graduate` tops up a wrapped-SOL vault's rent; and metadata totalling 37 bytes can launch. The launch check's wording now says only what it shows, and targets are told to accept any seed at least as large as the checked one. The sell-back race before a deadline is documented. The curve account's layout is unchanged, `Cancelled` is a new last status and `graduate` gains one account, so version 1.3 curves keep working. Each fix is tested through the real router in Pipeline's test suite (the fee-account check on a third or fourth mint only by its parts, since no test target declares one at graduation). See [`AUDIT.md`](AUDIT.md) for the audits.
 
+Version 1.5 is the mainnet candidate. It takes the fixes from a fifth Stronghold of Security audit, of this exact code and the router. Launch fees at a missed deadline stay in the curve instead of going to the fee recipient, so a creator can't earn them by missing it. Gifts to graduation's escrows stay there, `graduate` restores a wrapped-SOL vault that a rent rise left short, the launch check ignores a transfer fee that has been replaced, the smallest pool the price check accepts counts transfer fees, and an existing token whose curve sold nothing can be taken back after the deadline. The curve account starts with a layout version, and the program carries a `security.txt`.
+
 ## Build and test
 
 You need Rust (the version in `rust-toolchain.toml` is selected automatically) and `cargo-build-sbf` 4.4 or later for sBPF v3.
@@ -259,6 +266,16 @@ cargo install cargo-build-sbf --version 4.6.0 --locked
 cargo build-sbf --manifest-path programs/bonding-curve/Cargo.toml   # -> target/deploy/bonding_curve.so
 cargo test -p pipeline-curve-math                                    # pricing maths and property tests
 ```
+
+**Check the deployed program.** [`solana-verify`](https://github.com/Ellipsis-Labs/solana-verifiable-build) 0.5.2 or later rebuilds it in Docker, with the image and tools pinned in `Cargo.toml`:
+
+```sh
+solana-verify build "$PWD" --library-name bonding_curve --arch v3
+solana-verify get-executable-hash target/deploy/bonding_curve.so
+solana-verify get-program-hash -u devnet ETrmUegraeyB7B6fXBfANmV7w9aEwM3wUEUzFHqo5zAb
+```
+
+The last two hashes match when the program was built from the commit you checked out. Devnet runs `2eca495acba22a4e61b8ce41c4977414e7d5fd486c5f1d47f06d0b1320c7dc98`.
 
 Keypairs are never committed: `scripts/check-no-keypairs.sh` and the pre-commit hook (`git config core.hooksPath .githooks`) enforce it.
 

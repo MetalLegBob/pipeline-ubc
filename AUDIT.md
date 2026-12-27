@@ -1,6 +1,26 @@
 # Audits: bonding curve
 
-Three audits of this curve have been summarised here: the Stronghold of Security audit of version 1.3 and the Pipeline router, whose fixes are version 1.4 (below); the HackHack audit of version 1.2, whose fixes are version 1.3 ([further down](#version-13-the-hackhack-audit-of-version-12)); and the curve-only Stronghold of Security audit of version 1.1 ([further down](#version-11-stronghold-of-security-audit)).
+Four audits of this curve are summarised here: the Stronghold of Security audit of version 1.5 and the Pipeline router, before mainnet (below); the one of version 1.3 and the router, whose fixes are version 1.4 ([further down](#version-14-stronghold-of-security-audit-of-version-13-and-the-router)); the HackHack audit of version 1.2, whose fixes are version 1.3 ([further down](#version-13-the-hackhack-audit-of-version-12)); and the curve-only Stronghold of Security audit of version 1.1 ([further down](#version-11-stronghold-of-security-audit)).
+
+## Version 1.5: Stronghold of Security audit before mainnet
+
+A [Stronghold of Security](https://github.com/MetalLegBob/solana-vibes-kit) audit (27 December 2026) of the mainnet candidate: the Pipeline router and this curve, with the strategy interface and `crates/pipeline-curve-math`. It was automated; no outside firm has reviewed this version by hand.
+
+**Method.** Nine independent reviews, two rounds of hypotheses settled with LiteSVM tests through the real router, two independent reviews of the fixes, and a check of all 128 patterns in the audit's catalogue and every instruction. Pipeline's test suite passes against both the token programs its test tool bundles and the ones mainnet runs. The pricing maths is proven with Kani and Z3, and 15,000 random launches were fuzzed.
+
+**Result: no critical or high findings.** One medium, fixed. The rest are low or informational: fixed, or accepted and documented.
+
+| Severity | Finding | Status |
+|---|---|---|
+| Medium | **A creator could earn more by missing their own deadline than by graduating.** Launch fees went to the fee recipient at a missed deadline. A launch fee that never decays, with a threshold nobody can reach, also got round the 5% cap on the curve fee. | **Fixed:** they stay in the curve for good. |
+| Low | The launch check counted a transfer fee that had already been replaced, and could refuse an honest launch. | **Fixed.** |
+| Low | A gift to graduation's escrows added token transfers, which made a keeper's prepared hook accounts stale and could fail after a rent rise. | **Fixed:** gifts stay in the escrows. |
+| Low | After a rent rise anyone could sync a wrapped-SOL vault and leave it below the curve's records. | **Fixed** in `graduate`. Before a `redeem` or a claim, top the vault up (see the [README](README.md#refunds)). Until then, an exact completing buy can fall short by the difference, once per rent rise. |
+| Low | A creator can still collect launch fees when a **complete** curve misses its 3-day graduation window, by holding their own tokens and redeeming. | **Accepted.** It needs a graduation target that refuses to seed, and the creator chooses the target; a hostile one can already take the whole seed. |
+| Informational | The price check's smallest pool was too small at wide tolerances and ignored transfer fees. | **Fixed.** |
+| Informational | Nothing on chain checked the account's layout version. | **Fixed:** it is part of what the program checks before it reads a curve. |
+| Informational | An existing token whose curve sold nothing by its deadline was locked up for good. | **Fixed:** the leftover recipient can cancel it. One unit still held by a buyer blocks that (documented). |
+| Informational | The completing buyer's rounding gain isn't tiny on tokens with very few raw units; gifts that arrive after the first `redeem` stay in the curve. | **Documented.** |
 
 ## Version 1.4: Stronghold of Security audit of version 1.3 and the router
 
@@ -16,7 +36,7 @@ A [Stronghold of Security](https://github.com/MetalLegBob/solana-vibes-kit) audi
 |---|---|---|
 | H015 | **One lamport could force a refund.** Graduation seeded whatever the vaults held, so a gift to a completed curve's quote vault (one lamport of wrapped SOL, then a permissionless sync) raised the opening price above the price the launch check had offered. A target that accepts only a range then refused every graduation, and after 3 days the curve refunded. | **Fixed.** Graduation seeds from the curve's records: quote `min(raised + launch fees, quote vault − creator fees) − reward`, tokens `min(token vault, total_supply − sold) − unclaimed allocation`. Gifts can't change the seed. After graduation, every quote unit left in the vault, gifts included, goes to the fee recipient; token gifts join the leftover. |
 | H016 | **The gift paid for itself.** At one average refund rate, a holder of 81% of the tokens sold who sent that lamport got back 23.7 SOL more than they paid, and a later buyer 24.4 SOL less. | **Fixed** by removing the trigger (H015). The average rate itself is accepted, as before. |
-| H001 | **A buy just before a deadline could take earlier holders' refunds.** The first `redeem` after a deadline shared the whole vault, launch fees and gifts included, between the tokens sold, while trading stayed open until the second before. With launch fees in the vault the rate could be above the curve's ask: a buy one second before the deadline redeemed for 19.5% more than it cost, out of the earlier holders' refunds. | **Fixed.** A curve that reaches its deadline refunds the quote raised only, so the rate is the average price paid, never above a last-second buy's price. Launch fees and gifts go to the fee recipient, who can claim them once the deadline has passed, before or after anyone redeems. A curve whose graduation window closes still refunds everything in the vault but the creator's fees. |
+| H001 | **A buy just before a deadline could take earlier holders' refunds.** The first `redeem` after a deadline shared the whole vault, launch fees and gifts included, between the tokens sold, while trading stayed open until the second before. With launch fees in the vault the rate could be above the curve's ask: a buy one second before the deadline redeemed for 19.5% more than it cost, out of the earlier holders' refunds. | **Fixed.** A curve that reaches its deadline refunds the quote raised only, so the rate is the average price paid, never above a last-second buy's price. Launch fees and gifts go to the fee recipient, who can claim them once the deadline has passed, before or after anyone redeems (version 1.5 changed that: launch fees stay in the curve). A curve whose graduation window closes still refunds everything in the vault but the creator's fees. |
 
 ### Low findings
 

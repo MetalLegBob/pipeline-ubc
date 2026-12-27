@@ -12,3 +12,7 @@ codegen-units = 1
 [workspace.metadata.solana]
 # Platform tools used by cargo-build-sbf (sBPF v3 output).
 tools-version = "v1.58"
+
+[workspace.metadata.cli]
+# Selects the solana-verify Docker image.
+solana = "4.3.0"
