@@ -1,0 +1,21 @@
+{
+    "schema": "pipeline-strategy-metadata/1",
+    "name": "Pipeline UBC",
+    "description": "A universal bonding curve. Launch any token on a curve, new or existing, against SOL or any other token. When the curve has raised its target it graduates into any strategy registered with Pipeline that accepts seed liquidity, at the curve's final price. If it isn't graduated in time, or misses its deadline, holders return their tokens for a refund at one shared rate.",
+    "category": "launchpad",
+    "tags": ["bonding-curve", "launchpad", "token-2022"],
+    "links": {
+        "source": "https://github.com/MetalLegBob/pipeline-ubc",
+        "docs": "https://github.com/MetalLegBob/pipeline-ubc#readme",
+        "github": "https://github.com/MetalLegBob/pipeline-ubc",
+        "twitter": "https://x.com/fffactoryhq"
+    },
+    "source": {
+        "repository": "https://github.com/MetalLegBob/pipeline-ubc",
+        "commit": "9182bd2ab76298ca2f50d6f26e82dfce0bf84450",
+        "path": "programs/bonding-curve"
+    },
+    "security": {
+        "contact": "fraudsworthassociation@gmail.com"
+    }
+}
