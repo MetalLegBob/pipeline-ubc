@@ -11,7 +11,7 @@ A bonding curve for [Pipeline](https://github.com/MetalLegBob/pipeline), the per
 
 **Status: version 1.6, live on mainnet and devnet since 31 December 2026**, at the same address on both. The mainnet program is a [verified build](https://verify.osec.io/status/ETrmUegraeyB7B6fXBfANmV7w9aEwM3wUEUzFHqo5zAb) of this repository and is still upgradeable. Devnet curves launched before version 1.5 no longer load; pools they had already graduated into are not affected.
 
-> **Building launches or graduations yourself? Version 1.6 changed both.** A new token's launch is now signed by a *mint key* instead of the mint, and `graduate` takes two more accounts, so clients built for 1.5 can't launch new tokens or graduate. Launches of existing tokens, trades, claims and refunds are built as before, and curves launched on 1.5 carry on. The accounts are listed under [Launching](#launching) and [Graduating](#graduating); see also [What changed in 1.6](#what-changed-in-16).
+> **Building launches or graduations yourself? Version 1.6 changed both.** A new token's launch is now signed by a *mint key* instead of the mint, and `graduate` takes two more accounts, so clients built for 1.5 can't launch new tokens or graduate. Launches of existing tokens, trades, claims and refunds are built as before, and curves launched on 1.5 carry on. The [client packages](#repository) build both from version 0.9.0, or see [Launching](#launching) and [Graduating](#graduating) for the accounts, and [What changed in 1.6](#what-changed-in-16).
 >
 > **Strategy developers: graduation targets must now implement `pipeline_check_seed`.** Since version 1.3, every launch calls its target's read-only `pipeline_check_seed`, and a launch into a target without it fails. See [Make your AMM a graduation target](#make-your-amm-a-graduation-target).
 >
@@ -32,7 +32,7 @@ A bonding curve for [Pipeline](https://github.com/MetalLegBob/pipeline), the per
 | `crates/pipeline-curve-math` | Its pricing maths: the split solver, buys and sells, graduation amounts, the price check and refund payouts. Shared by the program and off-chain clients, with property tests and Lean proofs |
 | `ERRORS.md` | Every error code the curve returns, with its cause and the instructions that raise it |
 
-Rust and TypeScript client helpers (launch and graduation builders, account decoders) will be published separately. Until then, the layouts below are everything a client needs, and Pipeline's SDK quotes and trades a curve like any other market.
+**Client packages.** From version 0.9.0, [`@pipeline-sol/sdk`](https://github.com/MetalLegBob/pipeline/blob/main/sdk/ts/README.md#launch-a-token-on-the-bonding-curve) (TypeScript) and [`pipeline-client`](https://github.com/MetalLegBob/pipeline/blob/main/crates/pipeline-client/README.md) (Rust, module `curve`) build every instruction below and decode the curve account. The layouts below are for writing your own.
 
 ## Launching
 
@@ -223,7 +223,7 @@ Pipeline's example constant-product strategy is the reference implementation (ab
 | Graduate into the example pool, with the price check | about 190,000 (165,000 with the check off); up to about 240,000, depending on the addresses' PDA searches |
 | Graduate, register and add both fee accounts in one transaction | about 265,000 |
 
-Set the compute limit explicitly: graduation can exceed the default of 200,000 per instruction, and the target's own seeding comes on top (an outside three-mint target used about 215,000). 400,000 is a safe limit. During graduation the call depth is curve → target → token program → transfer hook, which fits but leaves no room if the target calls further programs with hooked tokens. A target can't be the hook program of either mint (the hook would re-enter the target), so the launch refuses that.
+Set the compute limit explicitly: graduation can exceed the default of 200,000 per instruction, and the target's own seeding comes on top (an outside three-mint target used about 215,000). 600,000 is a safe limit, with a transfer hook on both mints. During graduation the call depth is curve → target → token program → transfer hook, which fits but leaves no room if the target calls further programs with hooked tokens. A target can't be the hook program of either mint (the hook would re-enter the target), so the launch refuses that.
 
 Transaction size: a new-token launch takes up to 1,211 of the 1,232 bytes of a legacy transaction, or 1,243 with the longest metadata and a metadata authority. Extra check accounts (33 bytes each), or large target seed data (around 100 bytes or more) with long token metadata, push it over; then use a v0 transaction with an address lookup table. A graduation with a legacy transaction stops fitting past about 5 transfer-hook extra accounts with one hooked mint, or 2 each with both hooked, when `graduate` is sent alone; with a lookup table it works up to 15 per hooked mint with Token-2022 11.0, and up to Solana's limit of 64 accounts with 11.1, which mainnet runs.
 
