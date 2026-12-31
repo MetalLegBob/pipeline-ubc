@@ -1,6 +1,6 @@
 # Curve error codes
 
-Every error the curve program (`ETrmUegraeyB7B6fXBfANmV7w9aEwM3wUEUzFHqo5zAb` on devnet) can
+Every error the curve program (`ETrmUegraeyB7B6fXBfANmV7w9aEwM3wUEUzFHqo5zAb`) can
 return, what causes it and which instructions raise it. The
 [README](https://github.com/MetalLegBob/pipeline-ubc/blob/main/README.md) explains the
 instructions.

@@ -9,17 +9,18 @@ A bonding curve for [Pipeline](https://github.com/MetalLegBob/pipeline), the per
 - **Your split.** Choose the share sold on the curve and the share seeded into the pool; the rest is the creator allocation, locked until graduation and vesting to a wallet you name. Launches whose numbers can't work are refused.
 - **Every trade is a normal Pipeline swap**, so desks, charts, bots and the hosted Pipeline API see a launch from its first trade, with no curve-specific code. The API also shows each launch's target, progress and refunds ([`graduation`](https://github.com/MetalLegBob/pipeline/blob/main/docs/API.md#graduation)).
 
-**Status: version 1.5, live on devnet since 2026-12-27.** Not on mainnet yet. Version 1.5 has a new account layout, so curves launched on earlier versions no longer load; pools they had already graduated into are not affected.
+**Status: version 1.5, live on mainnet since 30 December 2026** and on devnet, at the same address on both. The mainnet program is a [verified build](https://verify.osec.io/status/ETrmUegraeyB7B6fXBfANmV7w9aEwM3wUEUzFHqo5zAb) of this repository and is still upgradeable. Devnet curves launched on earlier versions no longer load; pools they had already graduated into are not affected.
 
 > **Strategy developers: graduation targets must now implement `pipeline_check_seed`.** Since version 1.3, every launch calls its target's read-only `pipeline_check_seed`, and a launch into a target without it fails. See [Make your AMM a graduation target](#make-your-amm-a-graduation-target).
 >
 > **Accept any seed at least as large as the checked one.** The launch check offers the least seed graduation can offer. Graduation usually offers more, at a higher price when the launch has launch fees, so a target that accepts only a bounded range, a maximum or a price band can refuse at graduation, and the launch then refunds.
 
-| | Address |
-|---|---|
-| Curve program | [`ETrmUegraeyB7B6fXBfANmV7w9aEwM3wUEUzFHqo5zAb`](https://orbmarkets.io/address/ETrmUegraeyB7B6fXBfANmV7w9aEwM3wUEUzFHqo5zAb/history?cluster=devnet) |
-| Pipeline router | [`PiPEf4fFBpYXCtgfiWgVWzZNXnq2wZ7bnXidJCTwf34`](https://orbmarkets.io/address/PiPEf4fFBpYXCtgfiWgVWzZNXnq2wZ7bnXidJCTwf34/history?cluster=devnet) |
-| Pipeline's example constant-product pool (a graduation target) | [`yRptCdde1du1JYR2DcNFtLC1fkp5Asd6rE3XSvZoUFx`](https://orbmarkets.io/address/yRptCdde1du1JYR2DcNFtLC1fkp5Asd6rE3XSvZoUFx/history?cluster=devnet) |
+| | Mainnet | Devnet |
+|---|---|---|
+| Curve program | [`ETrmUegraeyB7B6fXBfANmV7w9aEwM3wUEUzFHqo5zAb`](https://orbmarkets.io/address/ETrmUegraeyB7B6fXBfANmV7w9aEwM3wUEUzFHqo5zAb/history) | [the same address](https://orbmarkets.io/address/ETrmUegraeyB7B6fXBfANmV7w9aEwM3wUEUzFHqo5zAb/history?cluster=devnet) |
+| Pipeline router | [`PiPEf4fFBpYXCtgfiWgVWzZNXnq2wZ7bnXidJCTwf34`](https://orbmarkets.io/address/PiPEf4fFBpYXCtgfiWgVWzZNXnq2wZ7bnXidJCTwf34/history) | [the same address](https://orbmarkets.io/address/PiPEf4fFBpYXCtgfiWgVWzZNXnq2wZ7bnXidJCTwf34/history?cluster=devnet) |
+| [Pipeline CPMM](https://github.com/MetalLegBob/pipeline-cpmm) (a graduation target) | [`PiPEXZ22yHJYUqXQWYdYcd8wZ3gAMEy5FC34eNkUa5X`](https://orbmarkets.io/address/PiPEXZ22yHJYUqXQWYdYcd8wZ3gAMEy5FC34eNkUa5X/history) | [the same address](https://orbmarkets.io/address/PiPEXZ22yHJYUqXQWYdYcd8wZ3gAMEy5FC34eNkUa5X/history?cluster=devnet) |
+| Pipeline's example constant-product pool (a graduation target) | | [`yRptCdde1du1JYR2DcNFtLC1fkp5Asd6rE3XSvZoUFx`](https://orbmarkets.io/address/yRptCdde1du1JYR2DcNFtLC1fkp5Asd6rE3XSvZoUFx/history?cluster=devnet) |
 
 ## Repository
 
@@ -255,7 +256,7 @@ Version 1.3 takes the fixes from the HackHack audit of version 1.2 and from an i
 
 Version 1.4 takes the fixes from a Stronghold of Security audit of curve 1.3 together with the router: graduation seeds from the curve's records, so a gift to its vaults can't push the seed off what the launch check checked, and leftover quote goes to the fee recipient; a deadline refund pays back the quote raised only, so a buy just before the deadline can't profit from launch fees; on an existing token the reward's token side stays in the curve, so the reward is worth at most its 1% cap; the leftover recipient can cancel an existing-token launch that hasn't opened (`cancel_launch`); `graduate` refuses a market Pipeline already has a record for, or whose extra vaults are its own fee accounts; the launch refuses a target that is a mint's transfer-hook program, checks the target at the higher of the current and scheduled transfer fee, and refuses a pool too small for the price check; `graduate` tops up a wrapped-SOL vault's rent; and metadata totalling 37 bytes can launch. The launch check's wording now says only what it shows, and targets are told to accept any seed at least as large as the checked one. The sell-back race before a deadline is documented. The curve account's layout is unchanged, `Cancelled` is a new last status and `graduate` gains one account, so version 1.3 curves keep working. Each fix is tested through the real router in Pipeline's test suite (the fee-account check on a third or fourth mint only by its parts, since no test target declares one at graduation). See [`AUDIT.md`](AUDIT.md) for the audits.
 
-Version 1.5 is the mainnet candidate. It takes the fixes from a fifth Stronghold of Security audit, of this exact code and the router. Launch fees at a missed deadline stay in the curve instead of going to the fee recipient, so a creator can't earn them by missing it. Gifts to graduation's escrows stay there, `graduate` restores a wrapped-SOL vault that a rent rise left short, the launch check ignores a transfer fee that has been replaced, the smallest pool the price check accepts counts transfer fees, and an existing token whose curve sold nothing can be taken back after the deadline. The curve account starts with a layout version, and the program carries a `security.txt`.
+Version 1.5 is the version on mainnet. It takes the fixes from a fifth Stronghold of Security audit, of this exact code and the router. Launch fees at a missed deadline stay in the curve instead of going to the fee recipient, so a creator can't earn them by missing it. Gifts to graduation's escrows stay there, `graduate` restores a wrapped-SOL vault that a rent rise left short, the launch check ignores a transfer fee that has been replaced, the smallest pool the price check accepts counts transfer fees, and an existing token whose curve sold nothing can be taken back after the deadline. The curve account starts with a layout version, and the program carries a `security.txt`.
 
 ## Build and test
 
@@ -273,10 +274,10 @@ cargo test -p pipeline-curve-math                                    # pricing m
 ```sh
 solana-verify build "$PWD" --library-name bonding_curve --arch v3
 solana-verify get-executable-hash target/deploy/bonding_curve.so
-solana-verify get-program-hash -u devnet ETrmUegraeyB7B6fXBfANmV7w9aEwM3wUEUzFHqo5zAb
+solana-verify get-program-hash -u mainnet ETrmUegraeyB7B6fXBfANmV7w9aEwM3wUEUzFHqo5zAb
 ```
 
-The last two hashes match when the program was built from the commit you checked out. Devnet runs `2eca495acba22a4e61b8ce41c4977414e7d5fd486c5f1d47f06d0b1320c7dc98`.
+The last two hashes match when the program was built from the commit you checked out. Mainnet and devnet both run `2eca495acba22a4e61b8ce41c4977414e7d5fd486c5f1d47f06d0b1320c7dc98`.
 
 Keypairs are never committed: `scripts/check-no-keypairs.sh` and the pre-commit hook (`git config core.hooksPath .githooks`) enforce it.
 
