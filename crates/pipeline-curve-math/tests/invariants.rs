@@ -83,10 +83,10 @@ fn random_curve(rng: &mut Rng) -> Option<Curve> {
 }
 
 fn random_fee(rng: &mut Rng) -> u16 {
-    // The program allows a 5% curve fee plus a 90% launch fee.
+    // The program allows a 10% curve fee, and 95% with the launch fee.
     match rng.range(0, 3) {
         0 => 0,
-        1 => rng.range(1, 500) as u16,
+        1 => rng.range(1, 1_000) as u16,
         _ => rng.range(0, 9_500) as u16,
     }
 }

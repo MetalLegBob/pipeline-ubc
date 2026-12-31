@@ -1,6 +1,35 @@
 # Audits: bonding curve
 
-Four audits of this curve are summarised here: the Stronghold of Security audit of version 1.5 and the Pipeline router, before mainnet (below); the one of version 1.3 and the router, whose fixes are version 1.4 ([further down](#version-14-stronghold-of-security-audit-of-version-13-and-the-router)); the HackHack audit of version 1.2, whose fixes are version 1.3 ([further down](#version-13-the-hackhack-audit-of-version-12)); and the curve-only Stronghold of Security audit of version 1.1 ([further down](#version-11-stronghold-of-security-audit)).
+The reviews of version 1.6, including a high-severity bug it fixes, come first. Then four audits are summarised: the Stronghold of Security audit of version 1.5 and the Pipeline router, before mainnet ([further down](#version-15-stronghold-of-security-audit-before-mainnet)); the one of version 1.3 and the router, whose fixes are version 1.4 ([further down](#version-14-stronghold-of-security-audit-of-version-13-and-the-router)); the HackHack audit of version 1.2, whose fixes are version 1.3 ([further down](#version-13-the-hackhack-audit-of-version-12)); and the curve-only Stronghold of Security audit of version 1.1 ([further down](#version-11-stronghold-of-security-audit)).
+
+## Version 1.6
+
+Version 1.6 went live on mainnet and devnet on 31 December 2026.
+
+### Fixed: a launcher could trap buyers with a reused mint address (high)
+
+**Affected:** versions up to 1.5, including the version on mainnet from 30 to 31 December 2026.
+
+**What was possible.** A new token's mint used to be an ordinary keypair's address. Token-2022 lets a mint be closed and made again at the same address, but token accounts made for the earlier mint survive with their old restrictions. So a dishonest launcher could first make a non-transferable mint at the address, open token accounts for chosen wallets, close the mint, and then launch a normal-looking token there. Those wallets could buy it but never sell, send or redeem it. The same trick on the curve's or the graduated pool's own accounts could stop buys or graduation.
+
+**Was it used?** No launch on mainnet used it. Every curve launched there on the affected version was checked: none of their mints had been closed and made again.
+
+**The fix.** The curve now makes each new token's mint at an address of its own, derived from a one-time key, where no earlier mint can have existed. It also refuses vaults and buyers' accounts that can't send tokens on, which covers launches of existing tokens as far as the program can see: it can't check wallets that receive such a token some other way.
+
+### Reviews
+
+Automated, like the earlier audits; no outside firm has reviewed this version by hand. It covered the changes since 1.5 and then the whole program again.
+
+**Result: no critical, high or medium findings left in the program.** What the reviews found on the way is fixed in the version that is live:
+
+| Finding | Status |
+|---|---|
+| A graduated pool's own vault could be prepared the same way on an existing token, leaving a pool nobody can buy from. | **Fixed:** `graduate` refuses it, and the curve refunds. |
+| A graduated market's Pipeline fee account could be prepared and frozen in advance, so trades there would fail with refunds already closed. | **Fixed:** `graduate` refuses a fee account that can't be paid. |
+| A quote whose issuer thaws accounts one by one lets anyone delay graduation by creating the fee account early. | **Accepted.** Trades on the new market would need the same thaw. |
+| SOL sent to a published mint *key* blocks that launch. | **Documented.** Publish the mint's address instead. |
+
+**Method.** Pipeline's test suite passes on the exact release build, with the token programs mainnet runs. Beside the earlier fuzzers, new ones attack every step as an outsider and give mints and token accounts a history before the launch; the second finds the bug above by itself on version 1.5. About 80,000 random curve lives, including 10,000 upgraded from 1.5 part way through, turned up nothing on 1.6. The pricing maths didn't change, and its Kani, Z3 and Lean proofs still pass.
 
 ## Version 1.5: Stronghold of Security audit before mainnet
 
