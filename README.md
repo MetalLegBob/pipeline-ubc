@@ -26,7 +26,7 @@ A bonding curve for [Pipeline](https://github.com/MetalLegBob/pipeline), the per
 | Path | What |
 |---|---|
 | `programs/bonding-curve` | The curve program (Anchor 1.2.2, sBPF v3) |
-| `crates/pipeline-curve-math` | Its pricing maths: the split solver, buys and sells, graduation amounts, the price check and refund payouts. Shared by the program and off-chain clients, with property tests |
+| `crates/pipeline-curve-math` | Its pricing maths: the split solver, buys and sells, graduation amounts, the price check and refund payouts. Shared by the program and off-chain clients, with property tests and Lean proofs |
 | `ERRORS.md` | Every error code the curve returns, with its cause and the instructions that raise it |
 
 Rust and TypeScript client helpers (launch and graduation builders, account decoders) will be published separately. Until then, the layouts below are everything a client needs, and Pipeline's SDK quotes and trades a curve like any other market.
@@ -265,6 +265,7 @@ You need Rust (the version in `rust-toolchain.toml` is selected automatically) a
 cargo install cargo-build-sbf --version 4.6.0 --locked
 cargo build-sbf --manifest-path programs/bonding-curve/Cargo.toml   # -> target/deploy/bonding_curve.so
 cargo test -p pipeline-curve-math                                    # pricing maths and property tests
+(cd crates/pipeline-curve-math/proofs && lean Curve.lean)            # Lean 4 proofs of the pricing maths
 ```
 
 **Check the deployed program.** [`solana-verify`](https://github.com/Ellipsis-Labs/solana-verifiable-build) 0.5.2 or later rebuilds it in Docker, with the image and tools pinned in `Cargo.toml`:

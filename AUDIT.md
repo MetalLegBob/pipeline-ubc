@@ -8,6 +8,8 @@ A [Stronghold of Security](https://github.com/MetalLegBob/solana-vibes-kit) audi
 
 **Method.** Nine independent reviews, two rounds of hypotheses settled with LiteSVM tests through the real router, two independent reviews of the fixes, and a check of all 128 patterns in the audit's catalogue and every instruction. Pipeline's test suite passes against both the token programs its test tool bundles and the ones mainnet runs. The pricing maths is proven with Kani and Z3, and 15,000 random launches were fuzzed.
 
+**Lean proofs (31 December 2026).** [`Curve.lean`](crates/pipeline-curve-math/proofs/Curve.lean) proves the pricing maths for every possible input and for any sequence of trades: the curve can always pay what it owes, nobody can trade quote or tokens out for free, the pool never opens below the curve's final price, and refunds never run out. The proofs are about a line-by-line model of the Rust, which gave the same answers as the compiled code on 386,261 random cases. They cover the maths, not the program's account handling.
+
 **Result: no critical or high findings.** One medium, fixed. The rest are low or informational: fixed, or accepted and documented.
 
 | Severity | Finding | Status |
