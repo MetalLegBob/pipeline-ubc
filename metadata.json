@@ -12,7 +12,7 @@
     },
     "source": {
         "repository": "https://github.com/MetalLegBob/pipeline-ubc",
-        "commit": "f4f488455d34aca23ede202f6e6ea05f2c4180e9",
+        "commit": "b7c1f957c2fc870fb3724036cf19c6c5310dca78",
         "path": "programs/bonding-curve"
     },
     "security": {
