@@ -14,6 +14,9 @@
 //! optional deadline, it refunds instead: holders return their tokens with `redeem` and
 //! all receive the same share of the quote raised, at the average price paid.
 //!
+//! Every launch also puts up a fixed bounty in SOL for whoever graduates it and sets its
+//! market up on Pipeline, so that anyone can run a keeper without losing money on it.
+//!
 //! Two launch modes:
 //! - **New mint:** setup creates a Token-2022 mint with built-in metadata at
 //!   `["mint", mint key]`, where the mint key is a fresh keypair that signs the launch. It
@@ -84,6 +87,13 @@ pub const MAX_COMBINED_FEE_BPS: u16 = 9_500;
 /// The graduation reward is a keeper tip, so like other keeper tips it is at most 1% (of
 /// the graduation threshold).
 pub const MAX_GRADUATION_REWARD_BPS: u16 = 100;
+/// 0.015 SOL that every launch's creator puts up, whatever the quote token is. Whoever
+/// graduates the curve and sets its market up on Pipeline is paid it by `claim_bounty`. If
+/// the curve can never graduate, `return_bounty` sends it to the fee recipient.
+///
+/// It is kept as SOL in the curve's account above what rent needs, so a curve from before
+/// version 1.7 simply holds none.
+pub const GRADUATION_BOUNTY_LAMPORTS: u64 = 15_000_000;
 /// A complete curve may graduate until this long after completion. From then on it
 /// refunds instead.
 pub const GRADUATION_WINDOW_SECONDS: i64 = 3 * 24 * 60 * 60;
@@ -216,6 +226,7 @@ pub mod bonding_curve {
             &accounts.curve.to_account_info(),
             CURVE_DISCRIMINATOR.len() + Curve::INIT_SPACE,
             0,
+            GRADUATION_BOUNTY_LAMPORTS,
             &crate::ID,
             &curve_seeds,
         )?;
@@ -1268,6 +1279,74 @@ pub mod bonding_curve {
         Ok(())
     }
 
+    /// Custom action, permissionless once the curve has graduated: pays the launch's bounty
+    /// to `recipient`, which the caller chooses.
+    ///
+    /// It waits until the new market is on Pipeline and the fee accounts for the token and
+    /// the quote exist, so the bounty pays for the whole job: someone who only graduated
+    /// would leave the rest to others. Put it at the end of the transaction that does the
+    /// job, as anyone may claim once it is done.
+    ///
+    /// With no bounty left (already paid, or a curve from before version 1.7) it pays
+    /// nothing and succeeds.
+    pub fn claim_bounty(ctx: Context<ClaimBounty>) -> Result<()> {
+        let accounts = &ctx.accounts;
+        let curve = &accounts.curve;
+        require!(curve.status == Status::Graduated, CurveError::BountyNotDue);
+        let market =
+            pipeline_market_signer_for(&curve.graduated_program, &curve.graduated_market_state);
+        require_keys_eq!(
+            accounts.market_record.key(),
+            market,
+            CurveError::WrongAccount
+        );
+        // `graduate` requires the record to be empty, so this one is the new market's.
+        require!(
+            accounts.market_record.owner.to_bytes() == psi::PIPELINE_PROGRAM_ID
+                && !accounts.market_record.data_is_empty(),
+            CurveError::BountyNotDue
+        );
+        let fee_authority = pipeline_fee_authority(&market);
+        for (account, mint, token_program) in [
+            (
+                &accounts.token_fee_account,
+                &curve.token_mint,
+                &curve.token_program,
+            ),
+            (
+                &accounts.quote_fee_account,
+                &curve.quote_mint,
+                &curve.quote_program,
+            ),
+        ] {
+            require_keys_eq!(
+                account.key(),
+                associated_token::get_associated_token_address_with_program_id(
+                    &fee_authority,
+                    mint,
+                    token_program,
+                ),
+                CurveError::WrongAccount
+            );
+            require!(
+                account.owner == token_program && !account.data_is_empty(),
+                CurveError::BountyNotDue
+            );
+        }
+        pay_bounty(curve, &accounts.recipient)
+    }
+
+    /// Custom action, permissionless once the curve can never graduate (it refunds or was
+    /// cancelled): sends the launch's bounty to the fee recipient's wallet.
+    pub fn return_bounty(ctx: Context<ReturnBounty>) -> Result<()> {
+        let curve = &ctx.accounts.curve;
+        require!(
+            curve.status == Status::Cancelled || curve.refunds_open(Clock::get()?.unix_timestamp),
+            CurveError::BountyNotDue
+        );
+        pay_bounty(curve, &ctx.accounts.fee_recipient)
+    }
+
     /// Custom action, for any holder once the curve refunds: returns `amount` tokens to
     /// the curve for the same share of the refund pool per token as every other holder.
     ///
@@ -2120,6 +2199,21 @@ impl<'info> NewVaults<'_, 'info> {
 // Helpers
 // ---------------------------------------------------------------------------------------
 
+/// Moves what is left of a launch's bounty to `recipient`. That is the SOL the curve holds
+/// above what rent needs, and at most one bounty at a time: a rise in rent makes it smaller,
+/// and SOL that somebody sent the curve goes to whoever asks for it next.
+fn pay_bounty<'info>(curve: &Account<'info, Curve>, recipient: &AccountInfo<'info>) -> Result<()> {
+    let curve = curve.to_account_info();
+    let rent = Rent::get()?.minimum_balance(curve.data_len());
+    let bounty = curve
+        .lamports()
+        .saturating_sub(rent)
+        .min(GRADUATION_BOUNTY_LAMPORTS);
+    curve.sub_lamports(bounty)?;
+    recipient.add_lamports(bounty)?;
+    Ok(())
+}
+
 /// Checks that `program` is `expected`, deployed, and registered with the router as a
 /// strategy: `registration` must be the router-owned `["strategy", expected]` account.
 fn require_registered_strategy(
@@ -2146,26 +2240,34 @@ fn require_registered_strategy(
 }
 
 /// Creates a PDA account of `space` bytes owned by `owner`, even if someone sent it lamports
-/// first. It is left with the rent for `extra_space` more bytes, which its owner may add.
+/// first. It is left with the rent for `extra_space` more bytes, which its owner may add,
+/// and `extra_lamports` on top.
 fn create_pda_account<'info>(
     payer: &AccountInfo<'info>,
     account: &AccountInfo<'info>,
     space: usize,
     extra_space: usize,
+    extra_lamports: u64,
     owner: &Pubkey,
     seeds: &[&[u8]],
 ) -> Result<()> {
-    let rent = Rent::get()?.minimum_balance(space + extra_space);
+    let lamports = Rent::get()?.minimum_balance(space + extra_space) + extra_lamports;
     let infos = [payer.clone(), account.clone()];
     if account.lamports() == 0 {
         invoke_signed(
-            &system_instruction::create_account(payer.key, account.key, rent, space as u64, owner),
+            &system_instruction::create_account(
+                payer.key,
+                account.key,
+                lamports,
+                space as u64,
+                owner,
+            ),
             &infos,
             &[seeds],
         )?;
         return Ok(());
     }
-    let top_up = rent.saturating_sub(account.lamports());
+    let top_up = lamports.saturating_sub(account.lamports());
     if top_up > 0 {
         invoke_signed(
             &system_instruction::transfer(payer.key, account.key, top_up),
@@ -2221,6 +2323,7 @@ fn create_new_mint<'info>(
         &mint,
         base_space,
         metadata_space,
+        0,
         &token_program,
         &[b"mint", mint_key.key.as_ref(), &[bump]],
     )?;
@@ -2807,6 +2910,30 @@ pub struct ClaimCreatorFees<'info> {
 }
 
 #[derive(Accounts)]
+pub struct ClaimBounty<'info> {
+    #[account(mut)]
+    pub curve: Account<'info, Curve>,
+    /// CHECK: whoever the caller wants paid.
+    #[account(mut)]
+    pub recipient: UncheckedAccount<'info>,
+    /// CHECK: checked in the handler: the router's record of the market the curve became.
+    pub market_record: UncheckedAccount<'info>,
+    /// CHECK: checked in the handler: that market's fee account for the token.
+    pub token_fee_account: UncheckedAccount<'info>,
+    /// CHECK: checked in the handler: that market's fee account for the quote.
+    pub quote_fee_account: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+pub struct ReturnBounty<'info> {
+    #[account(mut, has_one = fee_recipient)]
+    pub curve: Account<'info, Curve>,
+    /// CHECK: matched against the curve.
+    #[account(mut)]
+    pub fee_recipient: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
 pub struct SetFeeRecipient<'info> {
     pub fee_recipient: Signer<'info>,
     #[account(mut, has_one = fee_recipient)]
@@ -3022,6 +3149,8 @@ pub enum CurveError {
     AccountCannotSend,
     #[msg("A Pipeline fee account of the new market can't be paid, so trades there would fail")]
     FeeAccountCannotReceive,
+    #[msg("The bounty isn't due: a graduated curve's market must be registered with Pipeline and have its token and quote fee accounts, and only a curve that can never graduate returns it")]
+    BountyNotDue,
 }
 
 #[cfg(test)]

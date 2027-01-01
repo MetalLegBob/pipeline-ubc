@@ -1,6 +1,25 @@
 # Audits: bonding curve
 
-The reviews of version 1.6, including a high-severity bug it fixes, come first. Then four audits are summarised: the Stronghold of Security audit of version 1.5 and the Pipeline router, before mainnet ([further down](#version-15-stronghold-of-security-audit-before-mainnet)); the one of version 1.3 and the router, whose fixes are version 1.4 ([further down](#version-14-stronghold-of-security-audit-of-version-13-and-the-router)); the HackHack audit of version 1.2, whose fixes are version 1.3 ([further down](#version-13-the-hackhack-audit-of-version-12)); and the curve-only Stronghold of Security audit of version 1.1 ([further down](#version-11-stronghold-of-security-audit)).
+The review of version 1.7 comes first, then the reviews of version 1.6, including a high-severity bug it fixes ([further down](#version-16)). Then four audits are summarised: the Stronghold of Security audit of version 1.5 and the Pipeline router, before mainnet ([further down](#version-15-stronghold-of-security-audit-before-mainnet)); the one of version 1.3 and the router, whose fixes are version 1.4 ([further down](#version-14-stronghold-of-security-audit-of-version-13-and-the-router)); the HackHack audit of version 1.2, whose fixes are version 1.3 ([further down](#version-13-the-hackhack-audit-of-version-12)); and the curve-only Stronghold of Security audit of version 1.1 ([further down](#version-11-stronghold-of-security-audit)).
+
+## Version 1.7
+
+Version 1.7 went live on mainnet and devnet on 1 January 2027. It adds the graduation bounty: 0.015 SOL from every launch, held by the curve's account, and the two actions that pay it out.
+
+**Result: no findings in the program.** The review was automated, like the earlier ones; no outside firm has reviewed this version by hand.
+
+**Method.** Five independent reviewers each took a different side: who can take the bounty, whether it pays honest keepers, curves launched on earlier versions, random sequences of actions, and the client code and documentation. About 23,900 random sequences, 3 million steps in all, never took more from a curve than its bounty or left its account below rent. 18 deliberate bugs were planted in the program and the tests caught every one. Curves from version 1.6, in 14 different states, behaved the same after the upgrade. Pipeline's test suite passes on the release build.
+
+What the reviewers did find was in the software around the program, and is fixed there:
+
+| Finding | Status |
+|---|---|
+| A stranger could make a keeper split its work over several transactions, finish the job themselves and take the bounty. | **Fixed** in Pipeline's SDK and keeper: they prepare accounts first, and still graduate and claim together. |
+| A hostile target could pretend to need the same split, and make a keeper that is short of funds work at a loss. | **Fixed** in the keeper: short of funds, it only sends a graduation that claims its bounty in the same transaction. |
+| A hostile target could keep the rent a keeper lent it, for a profit of about 0.02 SOL a launch. Possible before this version too. | **Fixed** in the keeper: it lends less than such a launch costs, unless the launch has paid more in fees. A hostile target can still cost a keeper that much. |
+| A launch with no deadline that never fills keeps its bounty for good. | **Accepted** and documented. |
+
+The pricing maths didn't change, and its proofs still hold.
 
 ## Version 1.6
 
